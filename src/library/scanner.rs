@@ -291,6 +291,10 @@ impl Scanner {
         });
         let artist = t.artist.clone().unwrap_or_else(|| "Unknown Artist".into());
         let album_artist = t.album_artist.clone().unwrap_or_else(|| artist.clone());
+        let artists = if t.artists.is_empty() { vec![artist.clone()] } else { t.artists.clone() };
+        let album_artists = if t.album_artists.is_empty() { artists.clone() } else { t.album_artists.clone() };
+        let artists = serde_json::to_string(&artists)?;
+        let album_artists = serde_json::to_string(&album_artists)?;
         let album = t.album.clone().unwrap_or_default();
 
         let artist_id = cache.artist(tx, &album_artist, now).await?;
@@ -341,15 +345,16 @@ impl Scanner {
                      sample_rate = ?, bit_depth = ?, channels = ?, codec = ?, file_size = ?, \
                      mtime = ?, cover_id = ?, lyrics = ?, ytm_url = ?, spotify_url = ?, \
                      youtube_url = ?, rg_track_gain = ?, rg_album_gain = ?, fingerprint = ?, \
-                     updated_at = ? WHERE id = ? RETURNING id",
+                     artists = ?, album_artists = ?, mbid = ?, updated_at = ? WHERE id = ? RETURNING id",
                 )
             } else {
                 sqlx::query_scalar::<_, i64>(
                     "INSERT INTO tracks (path, title, artist, album, album_artist, album_id, artist_id, genre, \
                      year, date, track_no, track_total, disc_no, disc_total, duration_ms, bitrate, sample_rate, \
                      bit_depth, channels, codec, file_size, mtime, cover_id, lyrics, ytm_url, spotify_url, \
-                     youtube_url, rg_track_gain, rg_album_gain, fingerprint, updated_at, added_at) VALUES \
-                     (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                     youtube_url, rg_track_gain, rg_album_gain, fingerprint, artists, album_artists, mbid, \
+                     updated_at, added_at) VALUES \
+                     (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                      RETURNING id",
                 )
             };
@@ -384,6 +389,9 @@ impl Scanner {
                 .bind(t.rg_track_gain)
                 .bind(t.rg_album_gain)
                 .bind(&fingerprint)
+                .bind(&artists)
+                .bind(&album_artists)
+                .bind(&t.mbid)
                 .bind(now);
             query = match existing_id {
                 Some(id) => query.bind(id),

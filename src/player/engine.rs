@@ -37,7 +37,10 @@ pub enum EngineCmd {
     Pause,
     Stop,
     Seek(u64),
-    Volume(f32),
+    /// Set by a client, in percent.
+    Volume(u8),
+    /// The volume saved from last time: only for outputs that keep none.
+    RestoreVolume(u8),
 }
 
 #[derive(Debug)]
@@ -50,6 +53,8 @@ pub enum EngineEvent {
     NearEnd(u64),
     /// The track could not be played.
     Failed(u64, String),
+    /// The output's volume changed (e.g. in a mixer), in percent.
+    Volume(u8),
 }
 
 #[derive(Clone)]
@@ -122,6 +127,11 @@ enum Output {
 }
 
 impl Output {
+    /// Whether the output keeps its own volume, which mixers show.
+    fn has_volume(&self) -> bool {
+        !matches!(self, Output::Device(_))
+    }
+
     fn mixer(&self) -> &rodio::mixer::Mixer {
         match self {
             Output::Device(sink) => sink.mixer(),
@@ -134,10 +144,14 @@ impl Output {
 /// The default output is PipeWire when it is running (so the stream carries the
 /// daemon's name), otherwise the system default through cpal. A configured
 /// device is always opened through cpal.
-fn open_output(device: Option<&str>) -> Result<Output> {
+fn open_output(device: Option<&str>, events: &UnboundedSender<EngineEvent>) -> Result<Output> {
     #[cfg(all(feature = "pipewire", target_os = "linux"))]
     if device.is_none() {
-        match super::pipewire_out::PipewireOutput::open(super::OUTPUT_NAME) {
+        let events = events.clone();
+        let on_volume = Box::new(move |v| {
+            let _ = events.send(EngineEvent::Volume(v));
+        });
+        match super::pipewire_out::PipewireOutput::open(super::OUTPUT_NAME, on_volume) {
             Ok(out) => {
                 tracing::info!("audio output: PipeWire");
                 return Ok(Output::PipeWire(out));
@@ -145,7 +159,14 @@ fn open_output(device: Option<&str>) -> Result<Output> {
             Err(e) => tracing::info!("PipeWire unavailable ({e:#}), using the default audio device"),
         }
     }
+    let _ = events;
     open_device(device).map(Output::Device)
+}
+
+/// Perceptual curve for the software volume (outputs without their own).
+fn volume_factor(v: u8) -> f32 {
+    let x = f32::from(v.min(100)) / 100.0;
+    x * x
 }
 
 fn open_device(device: Option<&str>) -> Result<MixerDeviceSink> {
@@ -168,7 +189,7 @@ fn open_device(device: Option<&str>) -> Result<MixerDeviceSink> {
 pub fn spawn(
     device: Option<String>,
     ffmpeg: String,
-    volume: f32,
+    volume: u8,
     events: UnboundedSender<EngineEvent>,
 ) -> Result<EngineHandle> {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -178,7 +199,7 @@ pub fn spawn(
     std::thread::Builder::new()
         .name("audio-engine".into())
         .spawn(move || {
-            let output = match open_output(device.as_deref()) {
+            let output = match open_output(device.as_deref(), &events) {
                 Ok(o) => {
                     let _ = ready_tx.send(Ok(()));
                     o
@@ -188,18 +209,25 @@ pub fn spawn(
                     return;
                 }
             };
-            let player = Player::connect_new(output.mixer());
+            let mixer = output.mixer().clone();
+            let player = Player::connect_new(&mixer);
+            // PipeWire keeps the volume itself: no second one on top.
+            let volume = if output.has_volume() { 1.0 } else { volume_factor(volume) };
             player.set_volume(volume);
-            let mut engine = Engine { player, slots: VecDeque::new(), near_end_sent: false, last_finished: None, ffmpeg, events, position_ms: pos };
+            let mut engine = Engine { output, mixer, player, volume, slots: VecDeque::new(), near_end_sent: false, last_finished: None, ffmpeg, events, position_ms: pos };
             engine.run(rx);
-            drop(output);
         })?;
     ready_rx.recv().context("audio engine thread died")??;
     Ok(EngineHandle { tx, position_ms })
 }
 
 struct Engine {
+    output: Output,
+    mixer: rodio::mixer::Mixer,
+    /// Replaced, not cleared, to start over: see [`Engine::replace_player`].
     player: Player,
+    /// The software volume: 1 when the output has its own.
+    volume: f32,
     /// Mirrors the sources queued in the rodio player, the playing one first.
     slots: VecDeque<Slot>,
     near_end_sent: bool,
@@ -220,6 +248,30 @@ impl Engine {
             self.monitor();
         }
         self.player.stop();
+    }
+
+    /// Drops everything queued in rodio and starts with an empty player.
+    ///
+    /// `Player::clear` is not usable here: it only asks the audio thread to
+    /// skip as many sounds as are queued, a few milliseconds later. Sources
+    /// that end by themselves before that (cancelled ones end at once) leave
+    /// skips over, which then hit the next track appended — it ends straight
+    /// away and the queue moves on. A pending seek can likewise land on an
+    /// old source. A dropped player stops its own sounds within ~5 ms, and the
+    /// new one has none of that state.
+    fn replace_player(&mut self) {
+        for s in &self.slots {
+            s.cancelled.store(true, Ordering::Relaxed);
+        }
+        self.slots.clear();
+        let player = Player::connect_new(&self.mixer);
+        player.set_volume(self.volume);
+        drop(std::mem::replace(&mut self.player, player));
+    }
+
+    fn set_software_volume(&mut self, v: u8) {
+        self.volume = volume_factor(v);
+        self.player.set_volume(self.volume);
     }
 
     fn emit(&self, e: EngineEvent) {
@@ -253,11 +305,7 @@ impl Engine {
     fn handle(&mut self, cmd: EngineCmd) {
         match cmd {
             EngineCmd::Load { token, path, duration_ms, gain, start_ms, paused } => {
-                for s in &self.slots {
-                    s.cancelled.store(true, Ordering::Relaxed);
-                }
-                self.player.clear();
-                self.slots.clear();
+                self.replace_player();
                 self.near_end_sent = false;
                 self.last_finished = None;
                 self.position_ms.store(start_ms, Ordering::Relaxed);
@@ -304,11 +352,7 @@ impl Engine {
             EngineCmd::Play => self.player.play(),
             EngineCmd::Pause => self.player.pause(),
             EngineCmd::Stop => {
-                for s in &self.slots {
-                    s.cancelled.store(true, Ordering::Relaxed);
-                }
-                self.player.clear();
-                self.slots.clear();
+                self.replace_player();
                 self.position_ms.store(0, Ordering::Relaxed);
             }
             EngineCmd::Seek(ms) => {
@@ -325,7 +369,16 @@ impl Engine {
                     }
                 }
             }
-            EngineCmd::Volume(v) => self.player.set_volume(v),
+            EngineCmd::Volume(v) => match &self.output {
+                #[cfg(all(feature = "pipewire", target_os = "linux"))]
+                Output::PipeWire(out) => out.set_volume(v),
+                Output::Device(_) => self.set_software_volume(v),
+            },
+            EngineCmd::RestoreVolume(v) => {
+                if !self.output.has_volume() {
+                    self.set_software_volume(v);
+                }
+            }
         }
     }
 

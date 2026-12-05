@@ -49,7 +49,32 @@ pub struct Track {
     pub last_played: Option<i64>,
     pub added_at: i64,
     pub updated_at: i64,
+    /// Every track artist (JSON array); `artist` is them joined.
+    #[serde(serialize_with = "raw_json")]
+    pub artists: Option<String>,
+    /// Every album artist (JSON array); `album_artist` is them joined.
+    #[serde(serialize_with = "raw_json")]
+    pub album_artists: Option<String>,
+    /// MusicBrainz recording id.
+    pub mbid: Option<String>,
     pub favorite: bool,
+}
+
+impl Track {
+    pub fn artist_list(&self) -> Vec<String> {
+        names(self.artists.as_deref(), &self.artist)
+    }
+
+    pub fn album_artist_list(&self) -> Vec<String> {
+        names(self.album_artists.as_deref(), &self.album_artist)
+    }
+}
+
+/// A stored JSON array of names, or `[fallback]` (rows from before the arrays).
+pub fn names(json: Option<&str>, fallback: &str) -> Vec<String> {
+    json.and_then(|j| serde_json::from_str::<Vec<String>>(j).ok())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| if fallback.is_empty() { vec![] } else { vec![fallback.to_string()] })
 }
 
 #[derive(Debug, Clone, Serialize, FromRow)]
@@ -127,6 +152,13 @@ pub struct Scrobble {
     pub artist: String,
     pub album: Option<String>,
     pub album_artist: Option<String>,
+    /// Every track artist (JSON array).
+    #[serde(serialize_with = "raw_json")]
+    pub artists: Option<String>,
+    /// Every album artist (JSON array).
+    #[serde(serialize_with = "raw_json")]
+    pub album_artists: Option<String>,
+    pub mbid: Option<String>,
     pub duration_ms: Option<i64>,
     pub played_at: i64,
     pub source: String,

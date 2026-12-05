@@ -7,6 +7,9 @@
 //!
 //! The stream pulls from a rodio [`Mixer`], so the engine works the same as with
 //! a cpal device.
+//!
+//! The volume is the stream's own (what mixers show for the daemon): the daemon
+//! sets it, and changes made in a mixer are reported back.
 
 use std::num::NonZero;
 use std::sync::mpsc;
@@ -19,26 +22,43 @@ use pw::spa;
 use pw::spa::pod::Pod;
 use rodio::mixer::{Mixer, MixerSource};
 
+use super::MAX_VOLUME;
+
 const RATE: u32 = 48_000;
 const CHANNELS: u32 = 2;
 const SAMPLE_BYTES: usize = std::mem::size_of::<f32>();
 
+enum Ctl {
+    Quit,
+    Volume(u8),
+}
+
 pub struct PipewireOutput {
     mixer: Mixer,
-    quit: pw::channel::Sender<()>,
+    ctl: pw::channel::Sender<Ctl>,
     thread: Option<JoinHandle<()>>,
+}
+
+/// Mixers show the cube root of the stream's linear volume as the percentage.
+fn to_linear(percent: u8) -> f32 {
+    (f32::from(percent) / 100.0).powi(3)
+}
+
+fn to_percent(linear: f32) -> u8 {
+    (linear.max(0.0).cbrt() * 100.0).round().min(f32::from(MAX_VOLUME)) as u8
 }
 
 impl PipewireOutput {
     /// Connects a playback stream named `name`. Fails (quickly) when no PipeWire
     /// server is running, so the caller can fall back to another output.
-    pub fn open(name: &str) -> Result<Self> {
+    /// `on_volume` hears the stream's volume, in percent, whenever it changes.
+    pub fn open(name: &str, on_volume: Box<dyn Fn(u8) + Send>) -> Result<Self> {
         let (mixer, source) = rodio::mixer::mixer(NonZero::new(CHANNELS as u16).unwrap(), NonZero::new(RATE).unwrap());
-        let (quit_tx, quit_rx) = pw::channel::channel::<()>();
+        let (ctl_tx, ctl_rx) = pw::channel::channel::<Ctl>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
         let name = name.to_owned();
         let thread = std::thread::Builder::new().name("pipewire-out".into()).spawn(move || {
-            if let Err(e) = run(&name, source, quit_rx, &ready_tx) {
+            if let Err(e) = run(&name, source, ctl_rx, on_volume, &ready_tx) {
                 // Before `ready`: reported to `open`. After: the stream just stops.
                 if ready_tx.send(Err(e)).is_err() {
                     tracing::warn!("PipeWire output stopped");
@@ -46,7 +66,7 @@ impl PipewireOutput {
             }
         })?;
         match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Self { mixer, quit: quit_tx, thread: Some(thread) }),
+            Ok(Ok(())) => Ok(Self { mixer, ctl: ctl_tx, thread: Some(thread) }),
             Ok(Err(e)) => {
                 let _ = thread.join();
                 Err(e)
@@ -58,18 +78,29 @@ impl PipewireOutput {
     pub fn mixer(&self) -> &Mixer {
         &self.mixer
     }
+
+    /// Sets the stream's volume, in percent.
+    pub fn set_volume(&self, percent: u8) {
+        let _ = self.ctl.send(Ctl::Volume(percent));
+    }
 }
 
 impl Drop for PipewireOutput {
     fn drop(&mut self) {
-        let _ = self.quit.send(());
+        let _ = self.ctl.send(Ctl::Quit);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
     }
 }
 
-fn run(name: &str, source: MixerSource, quit: pw::channel::Receiver<()>, ready: &mpsc::Sender<Result<()>>) -> Result<()> {
+fn run(
+    name: &str,
+    source: MixerSource,
+    ctl: pw::channel::Receiver<Ctl>,
+    on_volume: Box<dyn Fn(u8) + Send>,
+    ready: &mpsc::Sender<Result<()>>,
+) -> Result<()> {
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
     // The client: what pulsemixer, pavucontrol and friends show as the name.
@@ -82,8 +113,8 @@ fn run(name: &str, source: MixerSource, quit: pw::channel::Receiver<()>, ready: 
     )?;
     let core = context.connect_rc(None).context("connecting to PipeWire")?;
 
-    let stream = pw::stream::StreamBox::new(
-        &core,
+    let stream = pw::stream::StreamRc::new(
+        core.clone(),
         name,
         properties! {
             *pw::keys::MEDIA_TYPE => "Audio",
@@ -109,6 +140,19 @@ fn run(name: &str, source: MixerSource, quit: pw::channel::Receiver<()>, ready: 
             } else {
                 tracing::debug!("PipeWire stream {old:?} -> {new:?}");
             }
+        })
+        .control_info(move |_, _, id, control| {
+            if id != spa::sys::SPA_PROP_channelVolumes || control.is_null() {
+                return;
+            }
+            // SAFETY: PipeWire hands a valid control for the length of the call.
+            let c = unsafe { &*control };
+            if c.values.is_null() || c.n_values == 0 {
+                return;
+            }
+            let values = unsafe { std::slice::from_raw_parts(c.values, c.n_values as usize) };
+            let linear = values.iter().sum::<f32>() / values.len() as f32;
+            on_volume(to_percent(linear));
         })
         .process(|stream, source| {
             let Some(mut buffer) = stream.dequeue_buffer() else { return };
@@ -162,7 +206,16 @@ fn run(name: &str, source: MixerSource, quit: pw::channel::Receiver<()>, ready: 
     )?;
 
     let ml = mainloop.clone();
-    let _quit = quit.attach(mainloop.loop_(), move |()| ml.quit());
+    let s = stream.clone();
+    let _ctl = ctl.attach(mainloop.loop_(), move |c| match c {
+        Ctl::Quit => ml.quit(),
+        Ctl::Volume(v) => {
+            let linear = to_linear(v);
+            if let Err(e) = s.set_control(spa::sys::SPA_PROP_channelVolumes, &[linear; CHANNELS as usize]) {
+                tracing::warn!("setting the PipeWire volume: {e}");
+            }
+        }
+    });
     let _ = ready.send(Ok(()));
     mainloop.run();
     Ok(())

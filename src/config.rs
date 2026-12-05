@@ -27,6 +27,9 @@ pub struct Config {
     pub public_url: Option<String>,
     /// Rescan the library (incrementally) when the daemon starts.
     pub scan_on_startup: bool,
+    /// A file can be in the queue only once: adding it again keeps the
+    /// entry that is already there.
+    pub unique_queue: bool,
     pub audio: AudioConfig,
     pub mpris: MprisConfig,
     pub discord: DiscordConfig,
@@ -113,6 +116,7 @@ impl Default for Config {
             auth_token: None,
             public_url: None,
             scan_on_startup: true,
+            unique_queue: true,
             audio: AudioConfig::default(),
             mpris: MprisConfig::default(),
             discord: DiscordConfig::default(),

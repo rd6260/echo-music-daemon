@@ -23,6 +23,12 @@ pub struct FileTags {
     pub artist: Option<String>,
     pub album: Option<String>,
     pub album_artist: Option<String>,
+    /// Every track artist; `artist` is them joined with ", ".
+    pub artists: Vec<String>,
+    /// Every album artist; `album_artist` is them joined with ", ".
+    pub album_artists: Vec<String>,
+    /// MusicBrainz recording id (Last.fm's track mbid).
+    pub mbid: Option<String>,
     pub genre: Option<String>,
     pub date: Option<String>,
     pub year: Option<i64>,
@@ -99,10 +105,18 @@ fn fill_from_tag(out: &mut FileTags, tag: &Tag, with_picture: bool) {
     }
 
     set(&mut out.title, tag.title());
-    set(&mut out.artist, tag.artist());
+    if out.artists.is_empty() {
+        out.artists = all_values(tag, ItemKey::TrackArtist);
+        set(&mut out.artist, (!out.artists.is_empty()).then(|| out.artists.join(", ")));
+    }
+    if out.album_artists.is_empty() {
+        out.album_artists = all_values(tag, ItemKey::AlbumArtist);
+        set(&mut out.album_artist, (!out.album_artists.is_empty()).then(|| out.album_artists.join(", ")));
+    }
     set(&mut out.album, tag.album());
-    set(&mut out.genre, tag.genre());
-    set(&mut out.album_artist, tag.get_string(ItemKey::AlbumArtist));
+    let genres = all_values(tag, ItemKey::Genre);
+    set(&mut out.genre, (!genres.is_empty()).then(|| genres.join("; ")));
+    set(&mut out.mbid, tag.get_string(ItemKey::MusicBrainzRecordingId));
     for key in [ItemKey::RecordingDate, ItemKey::Year, ItemKey::ReleaseDate, ItemKey::OriginalReleaseDate] {
         set(&mut out.date, tag.get_string(key));
     }
@@ -148,6 +162,20 @@ fn fill_from_tag(out: &mut FileTags, tag: &Tag, with_picture: bool) {
                 out.picture = Some(p.data().to_vec());
             }
     }
+}
+
+/// Every value of a field, in order and without repeats: a field can be
+/// repeated (Vorbis comments, MP4) or hold several values separated by NUL
+/// (ID3v2.4).
+fn all_values(tag: &Tag, key: ItemKey) -> Vec<String> {
+    let mut values: Vec<String> = Vec::new();
+    for v in tag.get_strings(key).flat_map(|v| v.split('\0')) {
+        let v = v.trim();
+        if !v.is_empty() && !values.iter().any(|x| x.eq_ignore_ascii_case(v)) {
+            values.push(v.to_string());
+        }
+    }
+    values
 }
 
 fn set_opt(slot: &mut Option<String>, value: &str) {

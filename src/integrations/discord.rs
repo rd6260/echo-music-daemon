@@ -1,5 +1,6 @@
 //! Discord rich presence ("Listening to ...").
 
+use std::collections::HashMap;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
@@ -7,7 +8,9 @@ use discord_rich_presence::activity::{Activity, ActivityType, Assets, Button, St
 use discord_rich_presence::{DiscordIpc, DiscordIpcClient};
 
 use crate::config::{Config, DiscordConfig};
+use crate::models::Track;
 use crate::player::{PlayState, PlayerHandle, PlayerStatus};
+use crate::scrobble::lastfm::{self, LastfmError};
 
 #[derive(Clone, PartialEq)]
 struct Presence {
@@ -28,6 +31,13 @@ pub fn start(player: PlayerHandle, config: &Config) {
         return;
     }
     let public_url = config.public_url.clone().map(|u| u.trim_end_matches('/').to_string());
+    // Discord fetches pictures itself, so without a public address for our
+    // own covers, Last.fm's are next best.
+    let mut art = (public_url.is_none() && !config.lastfm.api_key.is_empty())
+        .then(|| LastfmArt::new(lastfm::Client::new(config.lastfm.clone())));
+    if public_url.is_none() && art.is_none() {
+        tracing::info!("discord: no cover art (set public_url, or lastfm.api_key for Last.fm's covers)");
+    }
     let (tx, rx) = mpsc::channel::<Option<Presence>>();
 
     // Watch player status on the async side; the IPC client is blocking.
@@ -36,7 +46,10 @@ pub fn start(player: PlayerHandle, config: &Config) {
         let mut last: Option<Presence> = None;
         let mut first = true;
         loop {
-            let p = presence(&status.borrow_and_update(), &dc, public_url.as_deref());
+            let (mut p, track) = {
+                let st = status.borrow_and_update();
+                (presence(&st, &dc, public_url.as_deref()), st.track.clone())
+            };
             // Only resend when something visible changed (the start time drifts slightly
             // with every position sample, so allow 2s of slack).
             let changed = match (&last, &p) {
@@ -48,6 +61,11 @@ pub fn start(player: PlayerHandle, config: &Config) {
             };
             if changed || first {
                 first = false;
+                if let (Some(p), Some(t), Some(art)) = (p.as_mut(), &track, art.as_mut())
+                    && p.cover_url.is_none()
+                {
+                    p.cover_url = art.lookup(t).await;
+                }
                 last = p.clone();
                 if tx.send(p).is_err() {
                     break;
@@ -80,8 +98,10 @@ fn presence(st: &PlayerStatus, dc: &DiscordConfig, public_url: Option<&str>) -> 
     if let Some(u) = &t.spotify_url {
         links.push(("Spotify".to_string(), u.clone()));
     }
-    if let Some(u) = t.ytm_url.as_ref().or(t.youtube_url.as_ref()) {
+    if let Some(u) = &t.ytm_url {
         links.push(("YouTube Music".to_string(), u.clone()));
+    } else if let Some(u) = &t.youtube_url {
+        links.push(("YouTube".to_string(), u.clone()));
     }
     Some(Presence {
         title: t.title.clone(),
@@ -96,6 +116,68 @@ fn presence(st: &PlayerStatus, dc: &DiscordConfig, public_url: Option<&str>) -> 
         paused: st.state == PlayState::Pause,
         links,
     })
+}
+
+/// Album covers from Last.fm, remembered per album (misses too) so each is
+/// asked for once.
+struct LastfmArt {
+    client: lastfm::Client,
+    cache: HashMap<String, Option<String>>,
+    /// After an auth error (bad API key), stop asking.
+    disabled: bool,
+}
+
+impl LastfmArt {
+    const MAX_CACHED: usize = 5_000;
+
+    fn new(client: lastfm::Client) -> Self {
+        Self { client, cache: HashMap::new(), disabled: false }
+    }
+
+    async fn lookup(&mut self, t: &Track) -> Option<String> {
+        if self.disabled {
+            return None;
+        }
+        let album_artist = if t.album_artist.is_empty() { &t.artist } else { &t.album_artist };
+        // Tracks without an album are looked up one by one.
+        let key = if t.album.is_empty() {
+            format!("track\u{1f}{}\u{1f}{}", t.artist, t.title)
+        } else {
+            format!("album\u{1f}{album_artist}\u{1f}{}", t.album)
+        }
+        .to_lowercase();
+        if let Some(hit) = self.cache.get(&key) {
+            return hit.clone();
+        }
+        // Don't hold the presence back for long: without a picture now, the
+        // next change of track asks again.
+        let found = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.client.album_art(album_artist, &t.album, &t.artist, &t.title),
+        )
+        .await;
+        let url = match found {
+            Ok(Ok(url)) => url,
+            Ok(Err(LastfmError::Auth(e))) => {
+                tracing::warn!("discord: Last.fm refused the API key ({e}); no more cover lookups");
+                self.disabled = true;
+                return None;
+            }
+            Ok(Err(e)) => {
+                tracing::debug!("discord: Last.fm cover lookup: {e}");
+                return None;
+            }
+            Err(_) => {
+                tracing::debug!("discord: Last.fm cover lookup timed out");
+                return None;
+            }
+        };
+        if self.cache.len() >= Self::MAX_CACHED {
+            self.cache.clear();
+        }
+        self.cache.insert(key, url.clone());
+        url
+    }
 }
 
 /// Discord requires 2..=128 characters.

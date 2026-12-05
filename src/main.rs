@@ -4,12 +4,15 @@ mod db;
 mod events;
 mod integrations;
 mod library;
+mod lastfm_stats;
 mod lyrics;
 mod models;
 mod player;
 mod playlists;
 mod rules;
 mod scrobble;
+mod stats;
+mod stats_details;
 
 use std::path::PathBuf;
 use std::sync::Arc;

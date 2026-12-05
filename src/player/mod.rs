@@ -12,8 +12,11 @@ pub use engine::list_devices;
 
 /// How the daemon's audio stream is named in the system mixer.
 pub const OUTPUT_NAME: &str = "Echo Music Daemon";
+/// The highest volume the daemon reports (a mixer can set the stream above 100 %);
+/// clients themselves go up to 100.
+pub const MAX_VOLUME: u8 = 150;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -120,6 +123,7 @@ enum Cmd {
     Clear(Reply<()>),
     Move { from: usize, to: usize, reply: Reply<()> },
     Shuffle(Reply<()>),
+    Reorder(Vec<u64>, Reply<()>),
     Queue(oneshot::Sender<Queue>),
     LibraryChanged,
     Shutdown(oneshot::Sender<()>),
@@ -163,11 +167,13 @@ impl PlayerHandle {
     pub async fn next(&self) -> Result<()> { request!(self, Next) }
     pub async fn previous(&self) -> Result<()> { request!(self, Previous) }
     pub async fn seek(&self, ms: u64) -> Result<()> { request!(self, Seek, ms) }
-    pub async fn set_volume(&self, v: u8) -> Result<()> { request!(self, Volume, v.min(100)) }
+    /// In percent; over 100 only as a step down from a mixer's higher value.
+    pub async fn set_volume(&self, v: u8) -> Result<()> { request!(self, Volume, v.min(MAX_VOLUME)) }
     pub async fn set_modes(&self, m: Modes) -> Result<()> { request!(self, Modes, m) }
     pub async fn remove(&self, qids: Vec<u64>) -> Result<()> { request!(self, Remove, qids) }
     pub async fn clear(&self) -> Result<()> { request!(self, Clear) }
     pub async fn shuffle(&self) -> Result<()> { request!(self, Shuffle) }
+    pub async fn reorder(&self, qids: Vec<u64>) -> Result<()> { request!(self, Reorder, qids) }
 
     pub async fn add(&self, tracks: Vec<Track>, at: InsertAt, play: bool, replace: bool) -> Result<Vec<u64>> {
         let (tx, rx) = oneshot::channel();
@@ -287,7 +293,7 @@ pub fn start(
         match engine::spawn(
             config.audio.device.clone(),
             config.audio.ffmpeg.clone(),
-            volume_factor(config.audio.volume),
+            config.audio.volume,
             engine_tx,
         ) {
             Ok(e) => Some(e),
@@ -334,12 +340,6 @@ pub fn start(
     };
     tokio::spawn(actor.run(rx, engine_rx));
     PlayerHandle { tx, status: status_rx }
-}
-
-/// Perceptual volume curve.
-fn volume_factor(v: u8) -> f32 {
-    let x = f32::from(v.min(100)) / 100.0;
-    x * x
 }
 
 impl Actor {
@@ -509,7 +509,7 @@ impl Actor {
             Cmd::Volume(v, r) => {
                 self.volume = v;
                 if let Some(e) = &self.engine {
-                    e.send(EngineCmd::Volume(volume_factor(v)));
+                    e.send(EngineCmd::Volume(v));
                 }
                 self.dirty = true;
                 self.respond(r, Ok(()));
@@ -557,6 +557,10 @@ impl Actor {
             Cmd::Shuffle(r) => {
                 self.cmd_shuffle();
                 self.respond(r, Ok(()));
+            }
+            Cmd::Reorder(qids, r) => {
+                let res = self.cmd_reorder(&qids);
+                self.respond(r, res);
             }
             Cmd::Queue(r) => {
                 let _ = r.send(Queue { version: self.queue_version, index: self.index, items: self.queue.clone() });
@@ -732,24 +736,40 @@ impl Actor {
             InsertAt::Named(InsertNamed::Next) => self.index.map(|i| i + 1).unwrap_or(self.queue.len()),
             InsertAt::Index(i) => i.min(self.queue.len()),
         };
-        let entries: Vec<QueueEntry> = tracks
-            .into_iter()
-            .map(|track| {
-                let qid = self.next_qid;
-                self.next_qid += 1;
-                QueueEntry { qid, track }
-            })
-            .collect();
-        let qids: Vec<u64> = entries.iter().map(|e| e.qid).collect();
+        // One qid per requested track, in order: a track already queued
+        // (with `unique_queue`) answers with the entry that holds it.
+        let mut queued: HashMap<i64, u64> = if self.config.unique_queue {
+            self.queue.iter().map(|e| (e.track.id, e.qid)).collect()
+        } else {
+            HashMap::new()
+        };
+        let mut qids = Vec::with_capacity(tracks.len());
+        let mut entries = Vec::new();
+        for track in tracks {
+            if let Some(&qid) = queued.get(&track.id) {
+                qids.push(qid);
+                continue;
+            }
+            let qid = self.next_qid;
+            self.next_qid += 1;
+            if self.config.unique_queue {
+                queued.insert(track.id, qid);
+            }
+            qids.push(qid);
+            entries.push(QueueEntry { qid, track });
+        }
         let n = entries.len();
-        self.queue.splice(pos..pos, entries);
-        if let Some(i) = self.index
-            && i >= pos {
+        if n > 0 {
+            self.queue.splice(pos..pos, entries);
+            if let Some(i) = self.index
+                && i >= pos
+            {
                 self.index = Some(i + n);
             }
-        self.queue_changed();
-        if play {
-            self.start_index(pos, false)?;
+            self.queue_changed();
+        }
+        if play && let Some(i) = self.queue.iter().position(|e| e.qid == qids[0]) {
+            self.start_index(i, false)?;
         }
         Ok(qids)
     }
@@ -788,6 +808,24 @@ impl Actor {
         let current_qid = self.index.map(|i| self.queue[i].qid);
         let entry = self.queue.remove(from);
         self.queue.insert(to, entry);
+        self.index = current_qid.and_then(|q| self.queue.iter().position(|e| e.qid == q));
+        self.queue_changed();
+        Ok(())
+    }
+
+    /// Puts the queue in the order of `qids`, which must hold every entry once.
+    fn cmd_reorder(&mut self, qids: &[u64]) -> Result<()> {
+        let mut sorted = qids.to_vec();
+        sorted.sort_unstable();
+        let mut current: Vec<u64> = self.queue.iter().map(|e| e.qid).collect();
+        current.sort_unstable();
+        if sorted != current {
+            bail!("the queue changed; reload it and try again");
+        }
+        let current_qid = self.index.map(|i| self.queue[i].qid);
+        let mut entries: std::collections::HashMap<u64, QueueEntry> =
+            self.queue.drain(..).map(|e| (e.qid, e)).collect();
+        self.queue = qids.iter().filter_map(|q| entries.remove(q)).collect();
         self.index = current_qid.and_then(|q| self.queue.iter().position(|e| e.qid == q));
         self.queue_changed();
         Ok(())
@@ -853,6 +891,12 @@ impl Actor {
 
     fn on_engine(&mut self, ev: EngineEvent) {
         match ev {
+            EngineEvent::Volume(v) => {
+                if self.volume != v {
+                    self.volume = v;
+                    self.dirty = true;
+                }
+            }
             EngineEvent::NearEnd(token) => {
                 if Some(token) != self.playing_token || self.preloaded.is_some() {
                     return;
@@ -1032,7 +1076,7 @@ impl Actor {
         self.single = saved.single;
         self.consume = saved.consume;
         if let Some(e) = &self.engine {
-            e.send(EngineCmd::Volume(volume_factor(self.volume)));
+            e.send(EngineCmd::RestoreVolume(self.volume));
         }
         Ok(())
     }

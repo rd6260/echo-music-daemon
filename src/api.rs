@@ -120,9 +120,14 @@ pub fn router(state: AppState) -> Router {
         .route("/queue/clear", post(queue_clear))
         .route("/queue/move", post(queue_move))
         .route("/queue/shuffle", post(queue_shuffle))
+        .route("/queue/reorder", post(queue_reorder))
         // scrobbles
         .route("/scrobbles", get(scrobbles).post(submit_scrobbles))
         .route("/scrobbles/now-playing", post(now_playing))
+        .route("/stats/scrobbles", get(scrobble_stats))
+        .route("/stats/lastfm", get(lastfm_stats))
+        .route("/stats/scrobbles/details", get(scrobble_details))
+        .route("/stats/lastfm/details", get(lastfm_details))
         .route("/lastfm", get(lastfm_status))
         .route("/lastfm/retry", post(lastfm_retry))
         // sync & events
@@ -540,8 +545,13 @@ struct VolumeBody {
 
 async fn player_volume(State(s): State<AppState>, Json(b): Json<VolumeBody>) -> ApiResult<Json<Value>> {
     let v = match (b.volume, b.delta) {
-        (Some(v), _) => v,
-        (None, Some(d)) => (i16::from(s.player.status().volume) + d).clamp(0, 100) as u8,
+        (Some(v), _) => v.min(100),
+        // Up stops at 100 (a mixer may have gone past it: then up does nothing).
+        (None, Some(d)) => {
+            let cur = i16::from(s.player.status().volume);
+            let v = if d > 0 { (cur + d).min(cur.max(100)) } else { (cur + d).max(0) };
+            v as u8
+        }
         _ => return Err(ApiError(StatusCode::BAD_REQUEST, "volume or delta required".into())),
     };
     s.player.set_volume(v).await.map_err(player_err)?;
@@ -640,6 +650,11 @@ async fn queue_shuffle(State(s): State<AppState>) -> ApiResult<Json<Value>> {
     Ok(ok())
 }
 
+async fn queue_reorder(State(s): State<AppState>, Json(b): Json<QueueRemove>) -> ApiResult<Json<Value>> {
+    s.player.reorder(b.qids).await?;
+    Ok(ok())
+}
+
 // ---- scrobbles ------------------------------------------------------------------------------------
 
 #[derive(Deserialize)]
@@ -652,6 +667,85 @@ struct HistoryQuery {
 async fn scrobbles(State(s): State<AppState>, Query(q): Query<HistoryQuery>) -> ApiResult<Json<Value>> {
     let items = s.scrobbler.history(q.limit.unwrap_or(100).clamp(1, 5000), q.offset.unwrap_or(0), q.since).await?;
     Ok(Json(json!(items)))
+}
+
+#[derive(Deserialize)]
+struct StatsParams {
+    /// Unix seconds; default: the first play.
+    from: Option<i64>,
+    /// Unix seconds, exclusive; default: now.
+    to: Option<i64>,
+    /// The client's offset from UTC in minutes (east positive), for days and hours.
+    tz: Option<i64>,
+    limit: Option<i64>,
+}
+
+async fn scrobble_stats(State(s): State<AppState>, Query(q): Query<StatsParams>) -> ApiResult<Json<Value>> {
+    let query = crate::stats::StatsQuery {
+        from: q.from.unwrap_or(0),
+        to: q.to.unwrap_or_else(|| crate::db::now() + 1),
+        tz_offset_min: q.tz.unwrap_or(0).clamp(-14 * 60, 14 * 60),
+        limit: q.limit.unwrap_or(10).clamp(1, 100),
+    };
+    Ok(Json(json!(crate::stats::scrobble_stats(&s.db, &query).await?)))
+}
+
+#[derive(Deserialize)]
+struct DetailParams {
+    /// Unix seconds; default: everything.
+    from: Option<i64>,
+    /// Unix seconds, exclusive; default: now.
+    to: Option<i64>,
+    /// The client's offset from UTC in minutes.
+    tz: Option<i64>,
+}
+
+impl DetailParams {
+    fn range(&self) -> (i64, i64, i64) {
+        let now = crate::db::now() + 1;
+        (self.from.unwrap_or(0), self.to.unwrap_or(now).min(now), self.tz.unwrap_or(0).clamp(-14 * 60, 14 * 60))
+    }
+}
+
+async fn scrobble_details(State(s): State<AppState>, Query(q): Query<DetailParams>) -> ApiResult<Json<Value>> {
+    let (from, to, tz) = q.range();
+    Ok(Json(json!(crate::stats_details::local(&s.db, from, to, tz).await?)))
+}
+
+async fn lastfm_details(State(s): State<AppState>, Query(q): Query<DetailParams>) -> ApiResult<Json<Value>> {
+    let (from, to, tz) = q.range();
+    crate::lastfm_stats::details(&s.config, &s.db, from, to, tz)
+        .await
+        .map(Json)
+        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("{e:#}")))
+}
+
+#[derive(Deserialize)]
+struct LastfmStatsParams {
+    /// `today`, `week`, `month`, `three_months`, `year`, `all` or `custom`.
+    range: String,
+    from: Option<i64>,
+    /// Only for `custom`; the others end now.
+    to: Option<i64>,
+    tz: Option<i64>,
+    limit: Option<i64>,
+}
+
+async fn lastfm_stats(State(s): State<AppState>, Query(q): Query<LastfmStatsParams>) -> ApiResult<Json<Value>> {
+    let query = crate::lastfm_stats::LastfmQuery {
+        to: match (q.range.as_str(), q.to) {
+            ("custom", Some(to)) => to.min(crate::db::now() + 1),
+            _ => crate::db::now() + 1,
+        },
+        range: q.range,
+        from: q.from,
+        tz_offset_min: q.tz.unwrap_or(0).clamp(-14 * 60, 14 * 60),
+        limit: q.limit.unwrap_or(10).clamp(1, 100),
+    };
+    crate::lastfm_stats::stats(&s.config, &s.db, &query)
+        .await
+        .map(Json)
+        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("{e:#}")))
 }
 
 #[derive(Deserialize)]

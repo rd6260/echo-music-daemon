@@ -36,6 +36,7 @@ Errors are returned as `{"error": "message"}` with one of these statuses:
   "id": 2,
   "path": "Artist/Radiohead/In Rainbows (2007)/02 - Bodysnatchers.flac",
   "title": "Bodysnatchers", "artist": "Radiohead", "album": "In Rainbows", "album_artist": "Radiohead",
+  "artists": ["Radiohead"], "album_artists": ["Radiohead"], "mbid": "…",
   "album_id": 1, "artist_id": 1,
   "genre": "Alternative Rock", "year": 2007, "date": "2007-10-10",
   "track_no": 2, "track_total": 10, "disc_no": 1, "disc_total": 1,
@@ -53,6 +54,8 @@ Errors are returned as `{"error": "message"}` with one of these statuses:
 | Field | Meaning |
 | --- | --- |
 | `path` | Relative to `music_dir`. It is unique, but a file can move: use `id` as the key. |
+| `artists`, `album_artists` | Every value of the artist and album-artist tags (repeated fields or NUL-separated ID3v2.4 values), in order. `artist` and `album_artist` are them joined with ", ", and `genre` joins several genres with "; ". |
+| `mbid` | MusicBrainz recording id, when tagged. |
 | `added_at` | When the file first appeared in the library. It survives moves, renames and tag edits. |
 | `updated_at` | When the row last changed: tags, favourite flag, play count, etc. Drives `/sync`. |
 | `lyrics` | `0` none known, `1` embedded plain, `2` embedded synced. |
@@ -244,7 +247,7 @@ Every player command returns the new status.
 | `POST /player/next` | |
 | `POST /player/previous` | Restarts the track if more than 3 s in, otherwise goes to the previous one. |
 | `POST /player/seek` | `{"position_ms": 60000}` |
-| `POST /player/volume` | `{"volume": 0–100}` or `{"delta": -5}` |
+| `POST /player/volume` | `{"volume": 0–100}` or `{"delta": -5}`. With PipeWire this is the daemon's stream volume, the one mixers show, and changes made in a mixer show up in `volume`, up to 150. Clients set at most 100: a positive `delta` above 100 changes nothing, a negative one steps down from there. |
 | `POST /player/mode` | Any of `{"repeat", "random", "single", "consume"}` (booleans). Same meaning as in MPD. |
 
 ### Queue
@@ -257,6 +260,7 @@ Every player command returns the new status.
 | `POST /queue/clear` | |
 | `POST /queue/move` | `{"from": 4, "to": 0}` (positions) |
 | `POST /queue/shuffle` | Moves the current track to the top and shuffles the rest. |
+| `POST /queue/reorder` | `{"qids": [18, 17, …]}`: the whole queue in a new order (every qid once). `409` if the queue changed meanwhile. |
 
 `POST /queue/add` body; every field is optional, but at least one source must
 yield tracks:
@@ -281,7 +285,9 @@ yield tracks:
 | `play` | Start playing the added tracks, at `start_index` among them. |
 | `shuffle` | Shuffle the added tracks before inserting. |
 
-Returns `{"qids": [...], "status": …}`.
+Returns `{"qids": [...], "status": …}`: one qid per track asked for, in order.
+With `unique_queue` (the default) a track that is already in the queue is not
+added again; its qid is the entry already there, and `play` plays that entry.
 
 ## Scrobbles
 
@@ -291,11 +297,15 @@ shorter.
 
 | Method & path | Description |
 | --- | --- |
-| `GET /scrobbles?limit=100&offset=0&since=` | History, newest first. Each entry: `id`, `client_id`, `source`, `track_id`, `title`, `artist`, `album`, `album_artist`, `duration_ms`, `played_at`, `created_at`, `lastfm_status` (`pending`, `sent`, `ignored`, `failed`, `disabled`), `lastfm_error`, `attempts`. |
+| `GET /scrobbles?limit=100&offset=0&since=` | History, newest first. Each entry: `id`, `client_id`, `source`, `track_id`, `title`, `artist`, `album`, `album_artist`, `artists` and `album_artists` (arrays of every artist), `mbid`, `duration_ms`, `played_at`, `created_at`, `lastfm_status` (`pending`, `sent`, `ignored`, `failed`, `disabled`), `lastfm_error`, `attempts`. |
 | `POST /scrobbles` | Report plays made on a client (see below). |
 | `POST /scrobbles/now-playing` | `{"track_id"?, "title"?, "artist"?, "album"?, "duration_ms"?}`. Forwarded to Last.fm as now-playing. |
 | `GET /lastfm` | `{"enabled", "username", "authenticated", "pending", "failed", "error"}` |
 | `POST /lastfm/retry` | Mark failed scrobbles as pending and submit now. |
+| `GET /stats/scrobbles?from=&to=&tz=&limit=10` | Listening stats from the scrobbles above (not Last.fm): `plays`, `listened_ms`, distinct `tracks`/`artists`/`albums`, `first_played_at`, `top_tracks`/`top_artists`/`top_albums` (each with `plays`, `listened_ms` and a `track_id` for a picture), `days` (`[{day: "YYYY-MM-DD", plays, listened_ms}]`) and `hours` (24 counts). `from`/`to` are unix seconds (default: everything); `tz` is the client's UTC offset in minutes, for days and hours. |
+| `GET /stats/lastfm?range=&from=&to=&tz=&limit=10` | The same, from the Last.fm account in the config (needs `lastfm.username` and `lastfm.api_key`). `range` is `today`, `week`, `month` or `custom` (`from` .. `to`; counted from every scrobble), or `three_months`, `year` or `all` (Last.fm's charts; `days` then holds one entry per week or month, dated by its first day, and `hours` is empty). `listened_ms` is `null`, since Last.fm has no durations. Top entries carry a library `track_id` when one matches by name. Answers are cached for 3 minutes; Last.fm errors return 502. |
+| `GET /stats/scrobbles/details?from=&to=&tz=` | "More stats" for the daemon's own plays in `[from, to)`: `listened_ms`, `active_days` of `days_in_range`, `current_streak` and `longest_streak`, `busiest_day`, `sessions` (plays less than 20 min apart) and `longest_session`, `repeat` (most plays of one song in a day), `days`, `hours` (24) and `weekdays` (Monday first) with plays and `listened_ms`, `decades` and `genres` (from library tags), `sources`, `new_tracks`/`new_artists` (first plays ever), `avg_track_ms`, `longest_track`, `library` (`played` of `total`). |
+| `GET /stats/lastfm/details?from=&to=&tz=` | The same from Last.fm scrobbles (up to 12,000; `partial` is true past that). Lengths, years and genres come from the library tracks the scrobbles match (`timed_plays` of them); `new_*`, `library` and `sources` are `null`/empty. Cached for 3 minutes; Last.fm errors return 502. |
 
 Reporting plays from a client, including ones made while offline:
 
@@ -312,7 +322,11 @@ Reporting plays from a client, including ones made while offline:
 - `id` is chosen by the client and must be unique per play. Resubmitting a known
   `id` does nothing, so clients can retry freely after a timeout.
 - With `track_id`, the library's metadata is used. Without it, `title` and
-  `artist` are required.
+  `artist` (or `artists`, an array) are required; `album_artists` (array) and
+  `mbid` are optional.
+- Last.fm gets only the first artist as `artist` (as Spotify sends it), the
+  first album artist as `albumArtist` and the `mbid` when known. The local
+  history keeps every artist, and the stats count a play for each of them.
 - Returns `{"accepted": n}`, the number of new plays.
 - Plays are queued for Last.fm (when configured) and sent in batches with
   backoff. Plays Last.fm refuses (for example ones older than about two weeks)

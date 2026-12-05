@@ -94,6 +94,7 @@ expanded.
   "auth_token": null,
   "public_url": null,
   "scan_on_startup": true,
+  "unique_queue": true,
   "audio": { "enabled": true, "device": null, "replay_gain": "off", "volume": 80, "ffmpeg": "ffmpeg" },
   "mpris": { "enabled": true },
   "discord": { "enabled": false, "client_id": "", "fallback_image": null, "show_when_paused": false },
@@ -106,10 +107,12 @@ expanded.
 | --- | --- |
 | `data_dir` | Holds the database (`library.db`) and the cover cache (`covers/`). |
 | `auth_token` | If set, every API request needs `Authorization: Bearer <token>` or `?token=<token>`. Set it whenever `bind` is reachable from outside your machine. |
-| `public_url` | The address the daemon is reachable at from the internet, e.g. `https://music.example.com`. Only used for Discord cover images, which Discord fetches itself. |
+| `public_url` | The address the daemon is reachable at from the internet, e.g. `https://music.example.com`. Only used for Discord cover images, which Discord fetches itself. Without it, Discord shows Last.fm's cover for the album (this needs only `lastfm.api_key`, not scrobbling), then `discord.fallback_image`. |
+| `unique_queue` | A file can be in the queue only once (default). Adding a file that is already queued leaves the queue as it is; playing it plays the queued entry. `false` allows duplicates. |
 | `audio.enabled` | `false` makes the daemon a pure streaming server with no output device. Playback commands (play, seek, …) then return 409; the queue can still be edited. |
 | `audio.replay_gain` | `off`, `track` or `album`. |
-| `discord.client_id` | Discord needs an application id: create an application at <https://discord.com/developers/applications> and paste its id. Its name is what Discord shows ("Listening to *name*"). |
+| `audio.volume` | With PipeWire (the default output) the volume is the daemon's stream volume, the one pavucontrol and other mixers show: setting it in either place changes both, and PipeWire remembers it between runs. `audio.volume` is then unused; it is the starting volume only for other outputs (a configured `device`, or no PipeWire), where the daemon scales the audio itself. |
+| `discord.client_id` | Discord needs an application id: create an application at <https://discord.com/developers/applications> and paste its id. Its name is what Discord shows ("Listening to *name*"). Tracks with `SPOTIFY`, `YTM` or `YOUTUBE` link tags get up to two buttons (Spotify, then YouTube Music or YouTube); Discord shows them to others, not to you. |
 | `lastfm.*` | Scrobbling logs in with your username and password, but Last.fm also requires an API key and secret. Create them at <https://www.last.fm/api/account/create>. The password is used once to obtain a session key, which is stored in the database. |
 
 ## API

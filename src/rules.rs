@@ -534,6 +534,9 @@ mod tests {
             last_played: None,
             added_at: 1_700_000_000 + id * DAY,
             updated_at: 0,
+            artists: None,
+            album_artists: None,
+            mbid: None,
             favorite: id % 2 == 0,
         }
     }

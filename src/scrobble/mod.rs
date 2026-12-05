@@ -17,7 +17,7 @@ use self::lastfm::{Client, ItemResult, LastfmError, ScrobbleItem};
 use crate::config::Config;
 use crate::db::{self, Db};
 use crate::events::{Event, EventBus};
-use crate::models::{Scrobble, Track};
+use crate::models::{Scrobble, TRACK_SELECT, Track, names};
 
 /// Tracks shorter than this are never scrobbled (Last.fm rule).
 const MIN_TRACK_MS: i64 = 30_000;
@@ -54,9 +54,46 @@ pub struct ClientScrobble {
     pub artist: Option<String>,
     pub album: Option<String>,
     pub album_artist: Option<String>,
+    /// Every track artist, when the client knows them (`artist` otherwise).
+    pub artists: Option<Vec<String>>,
+    /// Every album artist (`album_artist` otherwise).
+    pub album_artists: Option<Vec<String>>,
+    /// MusicBrainz recording id.
+    pub mbid: Option<String>,
     pub duration_ms: Option<i64>,
     /// Unix seconds when playback started.
     pub played_at: i64,
+}
+
+/// A play to store.
+struct Play<'a> {
+    track_id: Option<i64>,
+    title: &'a str,
+    artists: Vec<String>,
+    album: Option<&'a str>,
+    album_artists: Vec<String>,
+    mbid: Option<&'a str>,
+    duration_ms: Option<i64>,
+    played_at: i64,
+    source: &'a str,
+    client_id: Option<&'a str>,
+}
+
+impl<'a> Play<'a> {
+    fn of_track(t: &'a Track, played_at: i64, source: &'a str, client_id: Option<&'a str>) -> Self {
+        Play {
+            track_id: Some(t.id),
+            title: &t.title,
+            artists: t.artist_list(),
+            album: Some(&t.album),
+            album_artists: t.album_artist_list(),
+            mbid: t.mbid.as_deref(),
+            duration_ms: Some(t.duration_ms),
+            played_at,
+            source,
+            client_id,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -142,9 +179,7 @@ impl Scrobbler {
             }
             PlaySession::Finished { track, started_at, played_ms } => {
                 if qualifies(track.duration_ms, played_ms) {
-                    self.record(Some(track.id), &track.title, &track.artist, Some(&track.album),
-                        Some(&track.album_artist), Some(track.duration_ms), started_at, "daemon", None)
-                        .await?;
+                    self.record(Play::of_track(&track, started_at, "daemon", None)).await?;
                     self.wake();
                 }
             }
@@ -169,30 +204,26 @@ impl Scrobbler {
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn record(
-        &self,
-        track_id: Option<i64>,
-        title: &str,
-        artist: &str,
-        album: Option<&str>,
-        album_artist: Option<&str>,
-        duration_ms: Option<i64>,
-        played_at: i64,
-        source: &str,
-        client_id: Option<&str>,
-    ) -> Result<bool> {
+    /// Stores a play with every artist and album artist (as JSON arrays, and
+    /// joined for display).
+    async fn record(&self, p: Play<'_>) -> Result<bool> {
+        let Play { track_id, title, artists, album, album_artists, mbid, duration_ms, played_at, source, client_id } = p;
         let status = if self.inner.client.is_some() { "pending" } else { "disabled" };
+        let json = |v: &Vec<String>| (!v.is_empty()).then(|| serde_json::to_string(v)).transpose();
         let res = sqlx::query(
             "INSERT OR IGNORE INTO scrobbles (client_id, track_id, title, artist, album, album_artist, \
-             duration_ms, played_at, source, lastfm_status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             artists, album_artists, mbid, duration_ms, played_at, source, lastfm_status, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(client_id)
         .bind(track_id)
         .bind(title)
-        .bind(artist)
+        .bind(artists.join(", "))
         .bind(album.filter(|a| !a.is_empty()))
-        .bind(album_artist.filter(|a| !a.is_empty()))
+        .bind(Some(album_artists.join(", ")).filter(|a| !a.is_empty()))
+        .bind(json(&artists)?)
+        .bind(json(&album_artists)?)
+        .bind(mbid.filter(|m| !m.is_empty()))
         .bind(duration_ms)
         .bind(played_at)
         .bind(source)
@@ -222,30 +253,44 @@ impl Scrobbler {
     pub async fn submit_from_client(&self, source: &str, items: Vec<ClientScrobble>) -> Result<usize> {
         let mut added = 0;
         for it in items {
-            let track = match it.track_id {
-                Some(id) => sqlx::query_as::<_, (String, String, String, String, i64)>(
-                    "SELECT title, artist, album, album_artist, duration_ms FROM tracks WHERE id = ?",
-                )
-                .bind(id)
-                .fetch_optional(&self.inner.db)
-                .await?,
+            let track: Option<Track> = match it.track_id {
+                Some(id) => sqlx::query_as(crate::db::sql(format!("{TRACK_SELECT} WHERE t.id = ?")))
+                    .bind(id)
+                    .fetch_optional(&self.inner.db)
+                    .await?,
                 None => None,
             };
-            let known = track.is_some();
-            let (title, artist, album, album_artist, duration) = match track {
-                Some((t, a, al, aa, d)) => (t, a, Some(al), Some(aa), Some(d)),
+            let play = match &track {
+                Some(t) => Play::of_track(t, it.played_at, source, Some(&it.id)),
+                // Unknown to the library (or no longer): the client's metadata.
                 None => {
-                    let (Some(t), Some(a)) = (it.title.clone(), it.artist.clone()) else { continue };
-                    (t, a, it.album.clone(), it.album_artist.clone(), it.duration_ms)
+                    let Some(title) = it.title.as_deref() else { continue };
+                    let artists = match &it.artists {
+                        Some(a) if !a.is_empty() => a.clone(),
+                        _ => match &it.artist {
+                            Some(a) => vec![a.clone()],
+                            None => continue,
+                        },
+                    };
+                    let album_artists = match &it.album_artists {
+                        Some(a) if !a.is_empty() => a.clone(),
+                        _ => it.album_artist.iter().cloned().collect(),
+                    };
+                    Play {
+                        track_id: None,
+                        title,
+                        artists,
+                        album: it.album.as_deref(),
+                        album_artists,
+                        mbid: it.mbid.as_deref(),
+                        duration_ms: it.duration_ms,
+                        played_at: it.played_at,
+                        source,
+                        client_id: Some(&it.id),
+                    }
                 }
             };
-            // A track id the library no longer knows is dropped (the metadata is kept).
-            let track_id = it.track_id.filter(|_| known);
-            if self
-                .record(track_id, &title, &artist, album.as_deref(), album_artist.as_deref(), duration,
-                    it.played_at, source, Some(&it.id))
-                .await?
-            {
+            if self.record(play).await? {
                 added += 1;
             }
         }
@@ -276,6 +321,7 @@ impl Scrobbler {
                     track,
                     album: np.album,
                     album_artist: None,
+                    mbid: None,
                     duration_s: np.duration_ms.map(|d| d / 1000),
                     timestamp: db::now(),
                 }
@@ -394,10 +440,11 @@ impl Scrobbler {
             let items: Vec<ScrobbleItem> = rows
                 .iter()
                 .map(|r| ScrobbleItem {
-                    artist: r.artist.clone(),
+                    artist: first(names(r.artists.as_deref(), &r.artist)).unwrap_or_else(|| r.artist.clone()),
                     track: r.title.clone(),
                     album: r.album.clone(),
-                    album_artist: r.album_artist.clone(),
+                    album_artist: first(names(r.album_artists.as_deref(), r.album_artist.as_deref().unwrap_or(""))),
+                    mbid: r.mbid.clone(),
                     duration_s: r.duration_ms.map(|d| d / 1000),
                     timestamp: r.played_at,
                 })
@@ -447,13 +494,21 @@ impl Scrobbler {
     }
 }
 
+/// Last.fm gets the first (primary) artist only, as Spotify does, and the
+/// primary album artist, so an album with guests on some tracks stays one
+/// album there.
 fn item_from_track(t: &Track, timestamp: i64) -> ScrobbleItem {
     ScrobbleItem {
-        artist: t.artist.clone(),
+        artist: first(t.artist_list()).unwrap_or_else(|| t.artist.clone()),
         track: t.title.clone(),
         album: (!t.album.is_empty()).then(|| t.album.clone()),
-        album_artist: (t.album_artist != t.artist).then(|| t.album_artist.clone()),
+        album_artist: first(t.album_artist_list()),
+        mbid: t.mbid.clone(),
         duration_s: (t.duration_ms > 0).then_some(t.duration_ms / 1000),
         timestamp,
     }
+}
+
+fn first(names: Vec<String>) -> Option<String> {
+    names.into_iter().next()
 }
