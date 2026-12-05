@@ -1,0 +1,135 @@
+# Echo Music Daemon
+
+A music daemon in the spirit of MPD. It plays music on the machine it runs on,
+and it is also a streaming backend for phones and other clients.
+
+- **Local playback** with a server-side queue: gapless, MPD-style
+  repeat/random/single/consume modes and ReplayGain. Formats symphonia can't
+  decode (opus) are played through ffmpeg.
+- **Streaming**: every track is served over HTTP with range requests, so
+  clients can play it, seek in it, or download it for offline use.
+- **Library database** (SQLite via sqlx), updated by a scan that:
+  - is incremental (size + mtime), with an optional full rescan;
+  - records when each file was *added*, separately from its modification time.
+    Moved or renamed files keep their id, added date, play count, favourite
+    flag and playlist entries;
+  - extracts cover art once and caches 256 px and 640 px JPEG versions next to
+    the original, deduplicated by content;
+  - stores embedded lyrics, synced (LRC) or plain;
+  - stores the `YTM`, `SPOTIFY` and `YOUTUBE` link tags.
+- **Lyrics**: embedded lyrics first, then [lrclib](https://lrclib.net). Misses
+  are remembered and retried after a configurable number of days.
+- **Integrations**: MPRIS (desktop media keys and widgets), Discord Rich
+  Presence ("Listening to …", with link buttons), and Last.fm scrobbling and
+  now-playing.
+- **Scrobbles** are always recorded locally. Last.fm submission is queued, so
+  plays made while the server or a phone was offline are sent once it is back.
+  Phones report their offline plays through the API, and resubmitting a play is
+  harmless.
+- **Rule-based playlists**: regular expressions and comparisons on title,
+  artist, album, genre, date, play count, date added, ... combined with
+  all/any. They update themselves when the library changes.
+- **Sync API** that lets clients keep an offline copy of the library and fetch
+  only what changed.
+
+The Android client is `echo_mpd`, which also still speaks MPD.
+
+## Build and run
+
+```sh
+cargo build --release
+./target/release/echo-music-daemon               # same as `run`
+$EDITOR ~/.config/echo-music-daemon/config.json  # at least: music_dir, then restart
+```
+
+The first start writes `~/.config/echo-music-daemon/config.json` with every
+setting at its default (readable only by you, since it will hold your Last.fm
+password).
+
+Building needs PipeWire's development files and clang (`pipewire` and `clang` on
+Arch, `libpipewire-0.3-dev` and `libclang-dev` on Debian/Ubuntu). To build
+without them, and play through ALSA only, use
+`cargo build --release --no-default-features`.
+
+Runtime requirements:
+
+- an audio output for local playback. With PipeWire running, the daemon plays
+  to it directly, and mixers show the stream as "Echo Music Daemon". Otherwise,
+  or when `audio.device` names a specific device, it uses ALSA.
+- `ffmpeg` on `PATH`, for opus and anything else symphonia can't decode.
+
+Other commands:
+
+| Command | What it does |
+| --- | --- |
+| `scan [--full]` | Updates the library. Asks the running daemon if there is one, otherwise scans in-process. |
+| `devices` | Lists audio output devices (for `audio.device`). |
+| `tags <file>` | Prints what the scanner reads from a file (tags, links, lyrics, cover). |
+| `init-config` | Writes a config file with every setting at its default (`run` does this too when there is none). |
+
+`-c <path>` selects another config file. Logging follows `RUST_LOG`, for
+example `RUST_LOG=echo_music_daemon=debug`.
+
+### As a systemd user service
+
+```sh
+mkdir -p ~/.config/systemd/user
+cp contrib/echo-music-daemon.service ~/.config/systemd/user/
+# Edit ExecStart if the binary isn't in ~/.cargo/bin.
+systemctl --user enable --now echo-music-daemon
+journalctl --user -u echo-music-daemon -f
+```
+
+## Configuration
+
+`~/.config/echo-music-daemon/config.json`. Every field is optional, and `~` is
+expanded.
+
+```json
+{
+  "music_dir": "~/Music",
+  "data_dir": "~/.local/share/echo-music-daemon",
+  "bind": "0.0.0.0:6681",
+  "name": "Echo Music Daemon",
+  "auth_token": null,
+  "public_url": null,
+  "scan_on_startup": true,
+  "audio": { "enabled": true, "device": null, "replay_gain": "off", "volume": 80, "ffmpeg": "ffmpeg" },
+  "mpris": { "enabled": true },
+  "discord": { "enabled": false, "client_id": "", "fallback_image": null, "show_when_paused": false },
+  "lastfm": { "enabled": false, "username": "", "password": "", "api_key": "", "api_secret": "", "now_playing": true },
+  "lyrics": { "lrclib": true, "lrclib_url": "https://lrclib.net", "retry_missing_after_days": 7 }
+}
+```
+
+| Setting | Notes |
+| --- | --- |
+| `data_dir` | Holds the database (`library.db`) and the cover cache (`covers/`). |
+| `auth_token` | If set, every API request needs `Authorization: Bearer <token>` or `?token=<token>`. Set it whenever `bind` is reachable from outside your machine. |
+| `public_url` | The address the daemon is reachable at from the internet, e.g. `https://music.example.com`. Only used for Discord cover images, which Discord fetches itself. |
+| `audio.enabled` | `false` makes the daemon a pure streaming server with no output device. Playback commands (play, seek, …) then return 409; the queue can still be edited. |
+| `audio.replay_gain` | `off`, `track` or `album`. |
+| `discord.client_id` | Discord needs an application id: create an application at <https://discord.com/developers/applications> and paste its id. Its name is what Discord shows ("Listening to *name*"). |
+| `lastfm.*` | Scrobbling logs in with your username and password, but Last.fm also requires an API key and secret. Create them at <https://www.last.fm/api/account/create>. The password is used once to obtain a session key, which is stored in the database. |
+
+## API
+
+HTTP + JSON under `/api`, and a WebSocket at `/api/events` for live updates.
+See [docs/API.md](docs/API.md).
+
+```sh
+curl localhost:6681/api/info
+curl -X POST localhost:6681/api/queue/add -H 'Content-Type: application/json' \
+     -d '{"album_id": 12, "replace": true, "play": true}'
+```
+
+## Layout
+
+| Path | Contents |
+| --- | --- |
+| `src/library/` | Scanner, tag reading (`tags.rs`), cover cache (`covers.rs`), queries |
+| `src/player/` | Queue/state actor (`mod.rs`), audio thread (`engine.rs`), ffmpeg fallback |
+| `src/scrobble/` | Local scrobbles and the Last.fm submit loop |
+| `src/integrations/` | MPRIS, Discord |
+| `src/api.rs` | HTTP/WebSocket API |
+| `migrations/` | Database schema |

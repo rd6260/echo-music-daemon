@@ -1,0 +1,17 @@
+[Unit]
+Description=Echo Music Daemon
+Documentation=file://%h/.config/echo-music-daemon/config.json
+After=network-online.target pipewire.service pulseaudio.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.cargo/bin/echo-music-daemon run
+Restart=on-failure
+RestartSec=5
+# The daemon saves its queue and position on SIGTERM.
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target
