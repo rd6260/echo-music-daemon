@@ -216,6 +216,7 @@ async fn counted(client: &Client, q: &LastfmQuery) -> Result<ScrobbleStats> {
         top_albums: top(albums.into_values(), |t| t.plays, limit),
         days,
         hours,
+        hours_listened_ms: None,
         recent: Vec::new(),
     })
 }
@@ -358,6 +359,7 @@ async fn charted(client: &Client, q: &LastfmQuery, period: &str, bucket: Bucket)
         top_albums,
         days,
         hours: Vec::new(),
+        hours_listened_ms: None,
         recent: Vec::new(),
     })
 }

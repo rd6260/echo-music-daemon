@@ -685,7 +685,7 @@ async fn scrobble_stats(State(s): State<AppState>, Query(q): Query<StatsParams>)
         from: q.from.unwrap_or(0),
         to: q.to.unwrap_or_else(|| crate::db::now() + 1),
         tz_offset_min: q.tz.unwrap_or(0).clamp(-14 * 60, 14 * 60),
-        limit: q.limit.unwrap_or(10).clamp(1, 100),
+        limit: q.limit.unwrap_or(10).clamp(1, 200),
     };
     Ok(Json(json!(crate::stats::scrobble_stats(&s.db, &query).await?)))
 }
@@ -740,7 +740,7 @@ async fn lastfm_stats(State(s): State<AppState>, Query(q): Query<LastfmStatsPara
         range: q.range,
         from: q.from,
         tz_offset_min: q.tz.unwrap_or(0).clamp(-14 * 60, 14 * 60),
-        limit: q.limit.unwrap_or(10).clamp(1, 100),
+        limit: q.limit.unwrap_or(10).clamp(1, 200),
     };
     crate::lastfm_stats::stats(&s.config, &s.db, &query)
         .await

@@ -34,6 +34,8 @@ pub struct ScrobbleStats {
     pub days: Vec<Day>,
     /// Plays per local hour, 0..=23.
     pub hours: Vec<i64>,
+    /// Listening time per local hour, 0..=23; unknown for Last.fm.
+    pub hours_listened_ms: Option<Vec<i64>>,
     /// The latest plays, newest first, whatever the range.
     pub recent: Vec<RecentPlay>,
 }
@@ -172,8 +174,9 @@ pub async fn scrobble_stats(db: &Db, q: &StatsQuery) -> Result<ScrobbleStats> {
     .fetch_all(db)
     .await?;
 
-    let by_hour: Vec<(i64, i64)> = sqlx::query_as(run(
-        "SELECT CAST(strftime('%H', local_at, 'unixepoch') AS INTEGER) AS h, COUNT(*) FROM p GROUP BY h",
+    let by_hour: Vec<(i64, i64, i64)> = sqlx::query_as(run(
+        "SELECT CAST(strftime('%H', local_at, 'unixepoch') AS INTEGER) AS h, COUNT(*), COALESCE(SUM(ms), 0) \
+         FROM p GROUP BY h",
     ))
     .bind(q.from)
     .bind(q.to)
@@ -181,9 +184,11 @@ pub async fn scrobble_stats(db: &Db, q: &StatsQuery) -> Result<ScrobbleStats> {
     .fetch_all(db)
     .await?;
     let mut hours = vec![0; 24];
-    for (h, n) in by_hour {
-        if let Some(slot) = hours.get_mut(h as usize) {
+    let mut hours_listened_ms = vec![0; 24];
+    for (h, n, ms) in by_hour {
+        if let (Some(slot), Some(ms_slot)) = (hours.get_mut(h as usize), hours_listened_ms.get_mut(h as usize)) {
             *slot = n;
+            *ms_slot = ms;
         }
     }
 
@@ -203,6 +208,7 @@ pub async fn scrobble_stats(db: &Db, q: &StatsQuery) -> Result<ScrobbleStats> {
         top_albums,
         days,
         hours,
+        hours_listened_ms: Some(hours_listened_ms),
         recent: recent(db, q.limit).await?,
     })
 }
@@ -249,6 +255,7 @@ mod tests {
         assert_eq!(s.days.len(), 1);
         assert_eq!(s.days[0].day, "2026-12-02");
         assert_eq!(s.hours[4], 4);
+        assert_eq!(s.hours_listened_ms.as_ref().unwrap().iter().sum::<i64>(), 800_000);
         assert_eq!(s.first_played_at, Some(base - 100_000));
         // A play with two artists counts for both.
         sqlx::query(
