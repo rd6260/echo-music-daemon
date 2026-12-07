@@ -9,12 +9,13 @@ mod lyrics;
 mod models;
 mod player;
 mod playlists;
+mod process;
 mod rules;
 mod scrobble;
 mod stats;
 mod stats_details;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -40,8 +41,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run the daemon (default).
+    /// Run the daemon in the foreground (default).
     Run,
+    /// Start the daemon in the background.
+    Start,
+    /// Stop the running daemon.
+    Stop,
+    /// Stop the daemon if it runs, then start it in the background.
+    Restart,
+    /// Show whether the daemon is running.
+    Status,
     /// Update the library database. Asks the running daemon, or scans directly if none is running.
     Scan {
         /// Re-read every file instead of only new and changed ones.
@@ -54,7 +63,14 @@ enum Command {
     Devices,
     /// Print what the scanner reads from a file.
     Tags { file: PathBuf },
+    /// Print the path of the current log file.
+    Logs {
+        /// Follow it instead (`tail -F`).
+        #[arg(short, long)]
+        follow: bool,
+    },
 }
+
 
 fn main() -> Result<()> {
     // Must happen before any other thread exists: the tokio runtime and the
@@ -85,17 +101,59 @@ fn label_audio_stream() {
     }
 }
 
-async fn async_main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,sqlx=warn,zbus=warn,symphonia=error,symphonia_bundle_mp3=error,lofty=error")),
-        )
-        .init();
+/// Logs to stdout and, for the daemon, to a daily file in `log_dir` (the last
+/// 7 kept). Keep the returned guard alive: it flushes the file on drop.
+fn init_logging(log_dir: Option<&Path>) -> Option<tracing_appender::non_blocking::WorkerGuard> {
+    use std::io::IsTerminal;
+    use tracing_appender::rolling::{Builder, Rotation};
+    use tracing_subscriber::prelude::*;
 
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        EnvFilter::new("info,sqlx=warn,zbus=warn,symphonia=error,symphonia_bundle_mp3=error,lofty=error")
+    });
+    let stdout = tracing_subscriber::fmt::layer().with_ansi(std::io::stdout().is_terminal());
+    let appender = log_dir.map(|dir| {
+        std::fs::create_dir_all(dir)?;
+        Builder::new()
+            .rotation(Rotation::DAILY)
+            .filename_prefix(process::LOG_PREFIX)
+            .filename_suffix("log")
+            .max_log_files(7)
+            .build(dir)
+            .map_err(std::io::Error::other)
+    });
+    let (file, guard, file_error) = match appender {
+        Some(Ok(appender)) => {
+            let (writer, guard) = tracing_appender::non_blocking(appender);
+            (Some(tracing_subscriber::fmt::layer().with_ansi(false).with_writer(writer)), Some(guard), None)
+        }
+        Some(Err(e)) => (None, None, Some(e)),
+        None => (None, None, None),
+    };
+    tracing_subscriber::registry().with(filter).with(stdout).with(file).init();
+    if let (Some(e), Some(dir)) = (file_error, log_dir) {
+        tracing::warn!("not writing a log file to {}: {e}", dir.display());
+    }
+
+    // A panicking background task otherwise dies with only a line on stderr.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        tracing::error!("panic: {info}");
+        default_hook(info);
+    }));
+    guard
+}
+
+async fn async_main() -> Result<()> {
     let cli = Cli::parse();
     let config_path = cli.config.clone().unwrap_or_else(Config::default_path);
+    let command = cli.command.unwrap_or(Command::Run);
+    // The daemon's logging starts once its config (and log_dir) is known.
+    if !matches!(command, Command::Run) {
+        init_logging(None);
+    }
 
-    match cli.command.unwrap_or(Command::Run) {
+    match command {
         Command::InitConfig => {
             Config::write_default(&config_path)?;
             println!("wrote {}", config_path.display());
@@ -120,19 +178,50 @@ async fn async_main() -> Result<()> {
             let config = Config::load(&config_path)?;
             scan_command(config, full).await
         }
-        Command::Run => {
-            if !config_path.exists() {
-                // Start with every setting spelled out, ready to edit.
-                match Config::write_default(&config_path) {
-                    Ok(()) => tracing::info!(
-                        "created {} with the default settings; edit it (at least music_dir) and restart",
-                        config_path.display()
-                    ),
-                    Err(e) => tracing::warn!("could not create {}: {e:#}; using the defaults", config_path.display()),
-                }
-            }
+        Command::Logs { follow } => {
             let config = Config::load(&config_path)?;
-            run(Arc::new(config)).await
+            let Some(path) = process::latest_log(&config.log_dir) else {
+                anyhow::bail!("no log files in {}", config.log_dir.display());
+            };
+            if follow {
+                std::process::Command::new("tail").arg("-F").arg(&path).status().context("running tail")?;
+            } else {
+                println!("{}", path.display());
+            }
+            Ok(())
+        }
+        Command::Start => process::start(&config_path, &Config::load(&config_path)?).await,
+        Command::Stop => process::stop(&config_path).await.map(|_| ()),
+        Command::Restart => {
+            let config = Config::load(&config_path)?;
+            process::stop(&config_path).await?;
+            process::start(&config_path, &config).await
+        }
+        Command::Status => {
+            if !process::status(&config_path, &Config::load(&config_path)?) {
+                // Like `systemctl status`: scripts can test for "not running".
+                std::process::exit(3);
+            }
+            Ok(())
+        }
+        Command::Run => {
+            // Start with every setting spelled out, ready to edit.
+            let created = (!config_path.exists()).then(|| Config::write_default(&config_path));
+            let config = Config::load(&config_path)?;
+            let _log_guard = init_logging(Some(&config.log_dir));
+            let _pid_file = process::PidFile::acquire(&process::pid_path(&config_path))
+                .inspect_err(|e| tracing::error!("{e:#}"))?;
+            match created {
+                Some(Ok(())) => tracing::info!(
+                    "created {} with the default settings; edit it (at least music_dir) and restart",
+                    config_path.display()
+                ),
+                Some(Err(e)) => tracing::warn!("could not create {}: {e:#}; using the defaults", config_path.display()),
+                None => {}
+            }
+            tracing::info!("logging to {}", config.log_dir.display());
+            // In the background stderr goes nowhere: the log must say why it stopped.
+            run(Arc::new(config)).await.inspect_err(|e| tracing::error!("{e:#}"))
         }
     }
 }

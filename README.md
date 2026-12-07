@@ -32,13 +32,25 @@ and it is also a streaming backend for phones and other clients.
 - **Sync API** that lets clients keep an offline copy of the library and fetch
   only what changed.
 
-The Android client is `echo_mpd`, which also still speaks MPD.
+## The Echo music system
+
+This project is one part of a small music system:
+
+| Project | What it does |
+| --- | --- |
+| [Echo Music Daemon](https://github.com/rd6260/echo-music-daemon) (this one) | The daemon: library, playback, streaming, scrobbling and the HTTP API the clients use. |
+| [emdpcpp](https://github.com/rd6260/emdpcpp) | Terminal client, after ncmpcpp. Controls the daemon's playback. |
+| [Echo MPD](https://github.com/rd6260/echo_mpd) | Android client: remote control, streaming and offline playback. Also speaks MPD. |
+| [songos](https://github.com/rd6260/songos) | TUI for building the library: downloads from YouTube Music, and fixes tags, cover art and lyrics. |
+
+songos writes the `YTM` and `SPOTIFY` link tags that the daemon reads.
 
 ## Build and run
 
 ```sh
 cargo build --release
-./target/release/echo-music-daemon               # same as `run`
+./target/release/echo-music-daemon               # same as `run`: in the foreground
+./target/release/echo-music-daemon start         # or in the background
 $EDITOR ~/.config/echo-music-daemon/config.json  # at least: music_dir, then restart
 ```
 
@@ -62,13 +74,22 @@ Other commands:
 
 | Command | What it does |
 | --- | --- |
+| `start` | Starts the daemon in the background, detached from the terminal, and waits until its API answers. Says so if it is already running. |
+| `stop` | Stops the running daemon (background or foreground) and waits for it to exit. |
+| `restart` | `stop`, then `start`. |
+| `status` | Whether the daemon is running, its PID and its log file. Exits with 3 when it isn't running. |
 | `scan [--full]` | Updates the library. Asks the running daemon if there is one, otherwise scans in-process. |
 | `devices` | Lists audio output devices (for `audio.device`). |
 | `tags <file>` | Prints what the scanner reads from a file (tags, links, lyrics, cover). |
 | `init-config` | Writes a config file with every setting at its default (`run` does this too when there is none). |
+| `logs [-f]` | Prints the path of the current log file, or follows it with `-f`. |
 
-`-c <path>` selects another config file. Logging follows `RUST_LOG`, for
-example `RUST_LOG=echo_music_daemon=debug`.
+`-c <path>` selects another config file.
+
+The daemon logs to stdout and to a file in `log_dir`
+(`~/.local/state/echo-music-daemon/` by default): one file per day,
+`echo-music-daemon.YYYY-MM-DD.log` (UTC date), with the last 7 kept. The level
+follows `RUST_LOG`, for example `RUST_LOG=echo_music_daemon=debug`.
 
 ### As a systemd user service
 
@@ -89,6 +110,7 @@ expanded.
 {
   "music_dir": "~/Music",
   "data_dir": "~/.local/share/echo-music-daemon",
+  "log_dir": "~/.local/state/echo-music-daemon",
   "bind": "0.0.0.0:6681",
   "name": "Echo Music Daemon",
   "auth_token": null,
@@ -106,6 +128,7 @@ expanded.
 | Setting | Notes |
 | --- | --- |
 | `data_dir` | Holds the database (`library.db`) and the cover cache (`covers/`). |
+| `log_dir` | Daily log files, the last 7 kept. |
 | `auth_token` | If set, every API request needs `Authorization: Bearer <token>` or `?token=<token>`. Set it whenever `bind` is reachable from outside your machine. |
 | `public_url` | The address the daemon is reachable at from the internet, e.g. `https://music.example.com`. Only used for Discord cover images, which Discord fetches itself. Without it, Discord shows Last.fm's cover for the album (this needs only `lastfm.api_key`, not scrobbling), then `discord.fallback_image`. |
 | `unique_queue` | A file can be in the queue only once (default). Adding a file that is already queued leaves the queue as it is; playing it plays the queued entry. `false` allows duplicates. |

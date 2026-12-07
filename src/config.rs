@@ -15,6 +15,8 @@ pub struct Config {
     pub music_dir: PathBuf,
     /// Where the database and the cover cache live.
     pub data_dir: PathBuf,
+    /// Where the daemon writes its log files (one per day, the last 7 kept).
+    pub log_dir: PathBuf,
     /// Address the HTTP API listens on.
     pub bind: String,
     /// Name the daemon reports to clients.
@@ -111,6 +113,9 @@ impl Default for Config {
             data_dir: dirs::data_dir()
                 .unwrap_or_else(|| home.join(".local/share"))
                 .join("echo-music-daemon"),
+            log_dir: dirs::state_dir()
+                .unwrap_or_else(|| home.join(".local/state"))
+                .join("echo-music-daemon"),
             bind: "0.0.0.0:6681".into(),
             name: "Echo Music Daemon".into(),
             auth_token: None,
@@ -186,6 +191,7 @@ impl Config {
         };
         config.music_dir = expand_tilde(&config.music_dir);
         config.data_dir = expand_tilde(&config.data_dir);
+        config.log_dir = expand_tilde(&config.log_dir);
         config.audio.volume = config.audio.volume.min(100);
         Ok(config)
     }

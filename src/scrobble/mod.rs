@@ -24,6 +24,8 @@ const MIN_TRACK_MS: i64 = 30_000;
 /// Played for this long, or half the track, whichever comes first.
 const SCROBBLE_AFTER_MS: u64 = 240_000;
 const SESSION_KEY: &str = "lastfm_session";
+/// Upper bound for one pass of the submit loop.
+const SUBMIT_ROUND_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// Events from the local player.
 pub enum PlaySession {
@@ -162,7 +164,18 @@ impl Scrobbler {
         });
         if self.inner.client.is_some() {
             let this = self.clone();
-            tokio::spawn(async move { this.submit_loop().await });
+            // Supervised: if the loop ever dies, pending plays would sit unsent until
+            // a restart, so start it again.
+            tokio::spawn(async move {
+                loop {
+                    let run = this.clone();
+                    match tokio::spawn(async move { run.submit_loop().await }).await {
+                        Err(e) if e.is_panic() => tracing::error!("last.fm submit loop panicked; restarting it"),
+                        _ => tracing::error!("last.fm submit loop stopped; restarting it"),
+                    }
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+            });
         }
     }
 
@@ -411,11 +424,14 @@ impl Scrobbler {
     async fn submit_loop(&self) {
         let mut backoff = Duration::from_secs(30);
         loop {
-            match self.submit_pending().await {
+            // Every request has its own timeout; this bounds a whole round, so nothing
+            // on the way (auth, database, network) can stall submissions for good.
+            let round = tokio::time::timeout(SUBMIT_ROUND_TIMEOUT, self.submit_pending()).await;
+            match round.unwrap_or_else(|_| Err(LastfmError::Temporary("submit round timed out".into()))) {
                 Ok(()) => backoff = Duration::from_secs(30),
                 Err(e) => {
-                    tracing::debug!("last.fm submit deferred: {e}");
                     backoff = (backoff * 2).min(Duration::from_secs(15 * 60));
+                    tracing::warn!("last.fm submit deferred (retry in {}s or on the next play): {e}", backoff.as_secs());
                 }
             }
             // Wake on new plays, or retry periodically (network may be back).

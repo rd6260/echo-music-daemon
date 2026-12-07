@@ -56,6 +56,7 @@ impl Client {
         let http = reqwest::Client::builder()
             .user_agent(concat!("echo-music-daemon/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(20))
+            .connect_timeout(Duration::from_secs(10))
             .build()
             .expect("http client");
         Self { http, config }
