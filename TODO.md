@@ -41,7 +41,7 @@ Projects:
 - [ ] **Auto mode** — find and set all tags automatically.
   - Review mode option: when on, ask the user to review/edit before saving; when off, save without confirmation.
 - [ ] Multi-select support.
-- [ ] **Duplicates tab** — find duplicate tracks.
+- [x] **Duplicates tab** — find duplicate tracks.
   - Very smart detection using both filenames and metadata; must catch non-exact matches.
   - Sort by confidence score.
   - Support groups of more than 2 duplicates of the same track.
