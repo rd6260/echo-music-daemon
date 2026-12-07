@@ -24,9 +24,9 @@ Projects:
 
 - [x] README: add a short line at the top about the name. *emdpcpp* comes from **ncmpcpp**, a project I really loved and the inspiration for emdpcpp. emdpcpp stands for **Echo Music Daemon Pretty Cool Penguin Player** — or, if you're in a serious mood, **Echo Music Daemon Playback Control Power Program**.
 - [x] On song change, the cursor should follow the new track and center it (same as pressing `o`).
-- [ ] Lyrics support: pressing `.` on a track shows its lyrics. If it's the currently playing track and synced lyrics are available, show them live.
-- [ ] Tab 5: Clock — a minimalist clock with currently playing track info and one line of synced lyrics.
-- [ ] Press `i` on a track to open a page with all the information about the track.
+- [x] Lyrics support: pressing `.` on a track shows its lyrics. If it's the currently playing track and synced lyrics are available, show them live.
+- [x] Tab 5: Clock — a minimalist clock with currently playing track info and one line of synced lyrics.
+- [x] Press `i` on a track to open a page with all the information about the track.
 - [x] Queue tab: pressing `C` clears the queue except the track under the cursor (ask for confirmation, like `c`).
 - [x] Find (`/`) should update on every key press.
 
@@ -34,7 +34,7 @@ Projects:
 
 - [ ] Refresh button on the stats screen.
 - [ ] Pretty home screen widgets (including DTD widgets).
-- [ ] Local and remote playback should have separate state (queue, etc.).
+- [x] Local and remote playback should have separate state (queue, etc.).
 
 ## SongOS
 
