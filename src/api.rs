@@ -566,7 +566,13 @@ async fn player_mode(State(s): State<AppState>, Json(m): Json<Modes>) -> ApiResu
 // ---- queue -------------------------------------------------------------------------------------
 
 async fn queue(State(s): State<AppState>) -> ApiResult<Json<Value>> {
-    Ok(Json(json!(s.player.queue().await?)))
+    let mut q = s.player.queue().await?;
+    // Queued tracks are copies from when they were added: take favorites from now.
+    let favorites = s.library.favorite_ids().await?;
+    for e in &mut q.items {
+        e.track.favorite = favorites.contains(&e.track.id);
+    }
+    Ok(Json(json!(q)))
 }
 
 #[derive(Deserialize)]

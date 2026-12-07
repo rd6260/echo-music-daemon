@@ -328,6 +328,12 @@ impl Library {
         .await?)
     }
 
+    /// Ids of all favorite tracks.
+    pub async fn favorite_ids(&self) -> Result<std::collections::HashSet<i64>> {
+        let ids: Vec<i64> = sqlx::query_scalar("SELECT track_id FROM favorites").fetch_all(&self.db).await?;
+        Ok(ids.into_iter().collect())
+    }
+
     pub async fn set_favorite(&self, track_id: i64, favorite: bool) -> Result<bool> {
         let now = crate::db::now();
         let changed = if favorite {
