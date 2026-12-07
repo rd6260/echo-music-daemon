@@ -51,11 +51,11 @@ songos writes the `YTM` and `SPOTIFY` link tags that the daemon reads.
 cargo build --release
 ./target/release/echo-music-daemon               # same as `run`: in the foreground
 ./target/release/echo-music-daemon start         # or in the background
-$EDITOR ~/.config/echo-music-daemon/config.json  # at least: music_dir, then restart
+$EDITOR ~/.config/echo-music-daemon/config.jsonc # at least: music_dir, then restart
 ```
 
-The first start writes `~/.config/echo-music-daemon/config.json` with every
-setting at its default (readable only by you, since it will hold your Last.fm
+The first start writes `~/.config/echo-music-daemon/config.jsonc` with every
+setting at its default and a comment explaining each one (readable only by you, since it will hold your Last.fm
 password).
 
 Building needs PipeWire's development files and clang (`pipewire` and `clang` on
@@ -103,10 +103,12 @@ journalctl --user -u echo-music-daemon -f
 
 ## Configuration
 
-`~/.config/echo-music-daemon/config.json`. Every field is optional, and `~` is
-expanded.
+`~/.config/echo-music-daemon/config.jsonc`: JSON with `//` and `/* */` comments
+and trailing commas allowed. A `config.json` there (the older name) is used when
+there is no `config.jsonc`, and is read the same way. Every field is optional,
+and `~` is expanded.
 
-```json
+```jsonc
 {
   "music_dir": "~/Music",
   "data_dir": "~/.local/share/echo-music-daemon",

@@ -32,7 +32,7 @@ use crate::library::scanner::Scanner;
 #[derive(Parser)]
 #[command(version, about = "A music daemon: local playback, streaming server, MPRIS, Discord and Last.fm")]
 struct Cli {
-    /// Config file (default: ~/.config/echo-music-daemon/config.json)
+    /// Config file (default: ~/.config/echo-music-daemon/config.jsonc, or config.json if only that exists)
     #[arg(short, long, global = true)]
     config: Option<PathBuf>,
     #[command(subcommand)]
