@@ -6,6 +6,7 @@
 
 pub mod lastfm;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,6 +18,7 @@ use self::lastfm::{Client, ItemResult, LastfmError, ScrobbleItem};
 use crate::config::Config;
 use crate::db::{self, Db};
 use crate::events::{Event, EventBus};
+use crate::library::scanner::normalize;
 use crate::models::{Scrobble, TRACK_SELECT, Track, names};
 
 /// Tracks shorter than this are never scrobbled (Last.fm rule).
@@ -527,4 +529,159 @@ fn item_from_track(t: &Track, timestamp: i64) -> ScrobbleItem {
 
 fn first(names: Vec<String>) -> Option<String> {
     names.into_iter().next()
+}
+
+/// Durations within this are the same recording (different encodes differ a little).
+const RELINK_DURATION_SLACK_MS: i64 = 3_000;
+
+/// What a play and a track are matched on.
+struct Identity {
+    title: String,
+    /// Primary artist.
+    artist: String,
+    album: String,
+    mbid: Option<String>,
+    duration_ms: Option<i64>,
+}
+
+impl Identity {
+    fn new(title: &str, artists: Vec<String>, album: Option<&str>, mbid: Option<&str>, duration_ms: Option<i64>) -> Self {
+        Identity {
+            title: normalize(title),
+            // Older plays store every artist in one string ("A, B"): compare the
+            // first name only, cut the same way on both sides.
+            artist: artists
+                .first()
+                .and_then(|a| a.split([',', '/', ';', '&']).next())
+                .map(normalize)
+                .unwrap_or_default(),
+            album: normalize(album.unwrap_or("")),
+            mbid: mbid.map(str::trim).filter(|m| !m.is_empty()).map(str::to_lowercase),
+            duration_ms: duration_ms.filter(|d| *d > 0),
+        }
+    }
+
+    /// Same title and primary artist; same album and length when both sides know them.
+    fn same_song(&self, other: &Identity) -> bool {
+        self.title == other.title
+            && self.artist == other.artist
+            && (self.album.is_empty() || other.album.is_empty() || self.album == other.album)
+            && match (self.duration_ms, other.duration_ms) {
+                (Some(a), Some(b)) => (a - b).abs() <= RELINK_DURATION_SLACK_MS,
+                _ => true,
+            }
+    }
+}
+
+/// The one track a play belongs to: by MusicBrainz id, else by title, primary
+/// artist, album and length. `None` when no track or more than one fits, so a
+/// play is never given to the wrong song.
+fn find_track(play: &Identity, tracks: &[(i64, Identity)], by_song: &HashMap<(&str, &str), Vec<usize>>) -> Option<i64> {
+    if let Some(mbid) = &play.mbid {
+        let mut hits = tracks.iter().filter(|(_, t)| t.mbid.as_ref() == Some(mbid));
+        if let (Some((id, _)), None) = (hits.next(), hits.next()) {
+            return Some(*id);
+        }
+    }
+    let candidates = by_song.get(&(play.title.as_str(), play.artist.as_str()))?;
+    let mut hits = candidates.iter().map(|&i| &tracks[i]).filter(|(_, t)| play.same_song(t));
+    match (hits.next(), hits.next()) {
+        (Some((id, _)), None) => Some(*id),
+        _ => None,
+    }
+}
+
+/// Links plays whose track is gone (deleted, or replaced by a new download of
+/// the same song) to the library track that is now that song, and adds them to
+/// its play count and last-played time. Returns how many were linked.
+pub async fn relink_orphans(db: &Db) -> Result<usize> {
+    let orphans: Vec<(i64, String, String, Option<String>, Option<String>, Option<String>, Option<i64>, i64)> =
+        sqlx::query_as(
+            "SELECT id, title, artist, artists, album, mbid, duration_ms, played_at FROM scrobbles WHERE track_id IS NULL",
+        )
+        .fetch_all(db)
+        .await?;
+    if orphans.is_empty() {
+        return Ok(0);
+    }
+    let rows: Vec<(i64, String, String, Option<String>, String, Option<String>, i64)> =
+        sqlx::query_as("SELECT id, title, artist, artists, album, mbid, duration_ms FROM tracks").fetch_all(db).await?;
+    let tracks: Vec<(i64, Identity)> = rows
+        .iter()
+        .map(|(id, title, artist, artists, album, mbid, duration_ms)| {
+            let artists = names(artists.as_deref(), artist);
+            (*id, Identity::new(title, artists, Some(album), mbid.as_deref(), Some(*duration_ms)))
+        })
+        .collect();
+    let mut by_song: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+    for (i, (_, t)) in tracks.iter().enumerate() {
+        by_song.entry((t.title.as_str(), t.artist.as_str())).or_default().push(i);
+    }
+
+    // track id -> (plays, latest played_at)
+    let mut gained: HashMap<i64, (i64, i64)> = HashMap::new();
+    let mut tx = db.begin().await?;
+    for (id, title, artist, artists, album, mbid, duration_ms, played_at) in &orphans {
+        let play = Identity::new(title, names(artists.as_deref(), artist), album.as_deref(), mbid.as_deref(), *duration_ms);
+        let Some(track_id) = find_track(&play, &tracks, &by_song) else { continue };
+        sqlx::query("UPDATE scrobbles SET track_id = ? WHERE id = ?").bind(track_id).bind(id).execute(&mut *tx).await?;
+        let g = gained.entry(track_id).or_insert((0, 0));
+        g.0 += 1;
+        g.1 = g.1.max(*played_at);
+    }
+    let now = db::now();
+    for (track_id, (plays, last)) in &gained {
+        sqlx::query(
+            "UPDATE tracks SET play_count = play_count + ?, \
+             last_played = MAX(COALESCE(last_played, 0), ?), updated_at = ? WHERE id = ?",
+        )
+        .bind(plays)
+        .bind(last)
+        .bind(now)
+        .bind(track_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(gained.values().map(|(plays, _)| *plays as usize).sum())
+}
+
+#[cfg(test)]
+mod relink_tests {
+    use super::*;
+
+    fn id(title: &str, artist: &str, album: &str, mbid: Option<&str>, ms: i64) -> Identity {
+        Identity::new(title, vec![artist.into()], Some(album), mbid, Some(ms))
+    }
+
+    fn find(play: &Identity, tracks: &[(i64, Identity)]) -> Option<i64> {
+        let mut by_song: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+        for (i, (_, t)) in tracks.iter().enumerate() {
+            by_song.entry((t.title.as_str(), t.artist.as_str())).or_default().push(i);
+        }
+        find_track(play, tracks, &by_song)
+    }
+
+    #[test]
+    fn matches_only_when_unambiguous() {
+        let tracks = vec![
+            (1, id("Demons", "Joji", "Smithereens", None, 180_000)),
+            (2, id("Glimpse of Us", "Joji", "Smithereens", Some("ABC"), 233_000)),
+            (3, id("Intro", "A", "One", None, 60_000)),
+            (4, id("Intro", "A", "Two", None, 60_000)),
+        ];
+        // Case, spacing and a slightly different encode still match.
+        assert_eq!(find(&id(" demons ", "JOJI", "smithereens", None, 181_500), &tracks), Some(1));
+        // MusicBrainz id wins over a differing title.
+        assert_eq!(find(&id("Glimpse Of Us (Remastered)", "Joji", "", Some("abc"), 0), &tracks), Some(2));
+        // Different album, or too different a length: another recording.
+        assert_eq!(find(&id("Demons", "Joji", "Live", None, 180_000), &tracks), None);
+        assert_eq!(find(&id("Demons", "Joji", "Smithereens", None, 200_000), &tracks), None);
+        // Artists stored as one joined string, as older plays do.
+        let tracks2 = vec![(5, id("Champakali", "Arpit Bala", "Keychain Laalu", None, 135_312))];
+        assert_eq!(find(&id("Champakali", "Arpit Bala, Natiq", "Keychain Laalu", None, 135_312), &tracks2), Some(5));
+        // Two tracks fit: leave it unlinked.
+        assert_eq!(find(&id("Intro", "A", "", None, 60_000), &tracks), None);
+        assert_eq!(find(&id("Intro", "A", "Two", None, 60_000), &tracks), Some(4));
+    }
 }

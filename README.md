@@ -13,6 +13,10 @@ and it is also a streaming backend for phones and other clients.
   - records when each file was *added*, separately from its modification time.
     Moved or renamed files keep their id, added date, play count, favourite
     flag and playlist entries;
+  - links plays of deleted files to the file that replaces them (the same song
+    downloaded again, say), restoring its play count. A play is matched by
+    MusicBrainz id, or by title, primary artist, album and length, and only
+    when exactly one track fits;
   - extracts cover art once and caches 256 px and 640 px JPEG versions next to
     the original, deduplicated by content;
   - stores embedded lyrics, synced (LRC) or plain;

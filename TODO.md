@@ -16,7 +16,7 @@ Projects:
 - [x] **Last.fm scrobbling bug** — "now playing" is detected, but tracks don't get scrobbled. Restarting the daemon flushes them all from the cache. If now-playing is reflected, scrobbling should work too. Could be a network issue? Investigate and fix.
 - [x] Save the log file alongside the config file. (Done in `~/.local/state/echo-music-daemon/` instead, by agreement; `log_dir` setting, `logs [-f]` command.)
 - [x] Move config from JSON to JSONC. (Daemon only; emdpcpp still reads the daemon's `config.json` with a plain JSON parser.)
-- [ ] **Local scrobble storage** — check whether local scrobbles store the source file path.
+- [x] **Local scrobble storage** — check whether local scrobbles store the source file path.
   - Undecided: should it store only metadata, or the file too?
   - If it stores the file: when that file no longer exists (moved, removed, or re-downloaded), remap the scrobble to the new file (match on title + artist + album, or an ID if available).
 

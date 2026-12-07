@@ -38,6 +38,8 @@ pub struct ScanStatus {
     pub updated: usize,
     pub moved: usize,
     pub removed: usize,
+    /// Plays of deleted tracks linked to the track that is now that song.
+    pub relinked: usize,
     pub errors: usize,
     pub error: Option<String>,
 }
@@ -120,8 +122,8 @@ impl Scanner {
                 Ok(()) => {
                     let st = this.status();
                     tracing::info!(
-                        "library scan done in {:.1?}: {} added, {} updated, {} moved, {} removed, {} errors",
-                        started.elapsed(), st.added, st.updated, st.moved, st.removed, st.errors
+                        "library scan done in {:.1?}: {} added, {} updated, {} moved, {} removed, {} plays relinked, {} errors",
+                        started.elapsed(), st.added, st.updated, st.moved, st.removed, st.relinked, st.errors
                     );
                 }
                 Err(e) => tracing::error!("library scan failed: {e:#}"),
@@ -129,7 +131,7 @@ impl Scanner {
             this.running.store(false, Ordering::SeqCst);
             this.publish();
             let st = this.status();
-            if st.added + st.updated + st.moved + st.removed > 0 {
+            if st.added + st.updated + st.moved + st.removed + st.relinked > 0 {
                 this.events.send(Event::Library);
             }
         });
@@ -255,6 +257,8 @@ impl Scanner {
         tx.commit().await?;
 
         self.remove_orphan_covers().await?;
+        let relinked = crate::scrobble::relink_orphans(&self.db).await?;
+        self.update(|s| s.relinked = relinked);
         Ok(())
     }
 
