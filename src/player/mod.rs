@@ -107,6 +107,29 @@ pub struct Modes {
 
 type Reply<T> = oneshot::Sender<Result<T>>;
 
+/// A play handed between this daemon and a client ("continue on phone /
+/// server"), so the track is scrobbled once, as one play, from when it began.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct Carry {
+    /// Unix seconds when the play began.
+    pub started_at: i64,
+    /// Listened so far.
+    pub played_ms: u64,
+    /// Already scrobbled: don't count it again.
+    #[serde(default)]
+    pub counted: bool,
+}
+
+/// What `release` hands over.
+#[derive(Debug, Clone, Serialize)]
+pub struct Released {
+    pub index: Option<usize>,
+    pub track_id: Option<i64>,
+    pub position_ms: u64,
+    pub was_playing: bool,
+    pub carry: Option<Carry>,
+}
+
 enum Cmd {
     Play(Option<usize>, Reply<()>),
     PlayQid(u64, Reply<()>),
@@ -125,6 +148,10 @@ enum Cmd {
     Shuffle(Reply<()>),
     Reorder(Vec<u64>, Reply<()>),
     Queue(oneshot::Sender<Queue>),
+    /// Play the entry from a position, continuing a play handed over by a client.
+    Resume { qid: u64, position_ms: u64, play: bool, carry: Option<Carry>, reply: Reply<()> },
+    /// Pause and hand the current play over to a client, without scrobbling it here.
+    Release(Reply<Released>),
     LibraryChanged,
     Shutdown(oneshot::Sender<()>),
 }
@@ -174,6 +201,17 @@ impl PlayerHandle {
     pub async fn clear(&self) -> Result<()> { request!(self, Clear) }
     pub async fn shuffle(&self) -> Result<()> { request!(self, Shuffle) }
     pub async fn reorder(&self, qids: Vec<u64>) -> Result<()> { request!(self, Reorder, qids) }
+
+    pub async fn resume(&self, qid: u64, position_ms: u64, play: bool, carry: Option<Carry>) -> Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(Cmd::Resume { qid, position_ms, play, carry, reply: tx })
+            .await
+            .map_err(|_| anyhow!("player stopped"))?;
+        rx.await.map_err(|_| anyhow!("player stopped"))?
+    }
+
+    pub async fn release(&self) -> Result<Released> { request!(self, Release) }
 
     pub async fn add(&self, tracks: Vec<Track>, at: InsertAt, play: bool, replace: bool) -> Result<Vec<u64>> {
         let (tx, rx) = oneshot::channel();
@@ -276,6 +314,8 @@ struct SessionState {
     started_at: i64,
     played_ms: u64,
     last_tick: Option<Instant>,
+    /// Scrobbled already (on the client it came from).
+    counted: bool,
 }
 
 pub fn start(
@@ -536,6 +576,23 @@ impl Actor {
             Cmd::Add { tracks, at, play, replace, reply } => {
                 let res = self.cmd_add(tracks, at, play, replace);
                 self.respond(reply, res);
+            }
+            Cmd::Resume { qid, position_ms, play, carry, reply } => {
+                let res = match self.queue.iter().position(|e| e.qid == qid) {
+                    Some(i) => self.load(i, position_ms, !play).map(|()| {
+                        if let (Some(c), Some(s)) = (carry, self.session.as_mut()) {
+                            s.started_at = c.started_at;
+                            s.played_ms = c.played_ms;
+                            s.counted = c.counted;
+                        }
+                    }),
+                    None => Err(anyhow!("no such queue entry")),
+                };
+                self.respond(reply, res);
+            }
+            Cmd::Release(reply) => {
+                let res = self.release();
+                self.respond(reply, Ok(res));
             }
             Cmd::Remove(qids, r) => {
                 self.cmd_remove(&qids);
@@ -1009,6 +1066,7 @@ impl Actor {
             started_at: db::now(),
             played_ms: 0,
             last_tick: (self.state == PlayState::Play).then(Instant::now),
+            counted: false,
         });
         let _ = self.sessions.send(PlaySession::started(&entry.track));
     }
@@ -1038,8 +1096,30 @@ impl Actor {
 
     fn end_session(&mut self) {
         self.tick_session();
-        if let Some(s) = self.session.take() {
+        if let Some(s) = self.session.take().filter(|s| !s.counted) {
             let _ = self.sessions.send(PlaySession::finished(s.track, s.started_at, s.played_ms));
+        }
+    }
+
+    /// Pauses and gives the current play away (it's not scrobbled here).
+    fn release(&mut self) -> Released {
+        self.tick_session();
+        let carry = self.session.take().map(|s| Carry { started_at: s.started_at, played_ms: s.played_ms, counted: s.counted });
+        let was_playing = self.state == PlayState::Play;
+        if was_playing {
+            self.pause();
+        }
+        let position_ms = match &self.engine {
+            Some(e) if self.state != PlayState::Stop => e.position_ms(),
+            _ => self.held_position_ms,
+        };
+        self.dirty = true;
+        Released {
+            index: self.index,
+            track_id: self.index.and_then(|i| self.queue.get(i)).map(|e| e.track.id),
+            position_ms,
+            was_playing,
+            carry,
         }
     }
 

@@ -114,6 +114,8 @@ pub fn router(state: AppState) -> Router {
         .route("/player/seek", post(player_seek))
         .route("/player/volume", post(player_volume))
         .route("/player/mode", post(player_mode))
+        .route("/player/handoff", post(player_handoff))
+        .route("/player/release", post(player_release))
         // queue
         .route("/queue", get(queue).delete(queue_remove))
         .route("/queue/add", post(queue_add))
@@ -491,6 +493,41 @@ async fn playlist_move(State(s): State<AppState>, Path(id): Path<i64>, Json(b): 
 
 fn player_err(e: anyhow::Error) -> ApiError {
     ApiError(StatusCode::CONFLICT, format!("{e:#}"))
+}
+
+/// "Continue on the server": a client's queue, position and play state, and
+/// the play of its current track so far (so it's scrobbled once, as one play).
+#[derive(Deserialize)]
+struct Handoff {
+    track_ids: Vec<i64>,
+    #[serde(default)]
+    index: usize,
+    #[serde(default)]
+    position_ms: u64,
+    #[serde(default)]
+    play: bool,
+    carry: Option<crate::player::Carry>,
+    /// Repeat, random, single, consume.
+    modes: Option<crate::player::Modes>,
+}
+
+async fn player_handoff(State(s): State<AppState>, Json(b): Json<Handoff>) -> ApiResult<Json<Value>> {
+    let current = *b.track_ids.get(b.index).ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "index out of range".into()))?;
+    let tracks = s.library.tracks_by_ids(&b.track_ids).await?;
+    // Tracks gone from the library are dropped; find the current one again.
+    let index = tracks.iter().position(|t| t.id == current).ok_or_else(|| not_found("track"))?;
+    let qids = s.player.add(tracks, InsertAt::Named(InsertNamed::End), false, true).await?;
+    if let Some(m) = b.modes {
+        s.player.set_modes(m).await?;
+    }
+    s.player.resume(qids[index], b.position_ms, b.play, b.carry).await.map_err(player_err)?;
+    Ok(Json(json!({ "status": s.player.status() })))
+}
+
+/// "Continue on phone": pauses here and hands over where playback is and the
+/// current play so far, which the client finishes and scrobbles.
+async fn player_release(State(s): State<AppState>) -> ApiResult<Json<Value>> {
+    Ok(Json(json!(s.player.release().await?)))
 }
 
 async fn player_status(State(s): State<AppState>) -> Json<Value> {
