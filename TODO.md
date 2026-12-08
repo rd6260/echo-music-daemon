@@ -38,7 +38,7 @@ Projects:
 
 ## SongOS
 
-- [ ] **Auto mode** — find and set all tags automatically.
+- [x] **Auto mode** — find and set all tags automatically.
   - Review mode option: when on, ask the user to review/edit before saving; when off, save without confirmation.
 - [ ] Multi-select support.
 - [x] **Duplicates tab** — find duplicate tracks.
